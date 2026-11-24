@@ -26,18 +26,18 @@ using namespace fbx::xkit;
 using namespace fbx::shared;
 
 // XBus client pointer set in on_init — used by play/stop callbacks to
-// inhibit/uninhibit the screen saver while video is playing.
+// keep the screen on (no dimming, no locking) while video is playing.
 static XBusClient* g_xbus = nullptr;
 
-static void ssInhibit() {
+static void idleHold() {
     if (g_xbus)
-        g_xbus->Call("com.freebsdx.ScreenSaver",
-                     static_cast<uint32_t>(ScreenSaverOpcode::Inhibit), {}, nullptr);
+        g_xbus->Call("com.freebsdx.Idle",
+                     static_cast<uint32_t>(IdleOpcode::Hold), {}, nullptr);
 }
-static void ssUninhibit() {
+static void idleRelease() {
     if (g_xbus)
-        g_xbus->Call("com.freebsdx.ScreenSaver",
-                     static_cast<uint32_t>(ScreenSaverOpcode::Uninhibit), {}, nullptr);
+        g_xbus->Call("com.freebsdx.Idle",
+                     static_cast<uint32_t>(IdleOpcode::Release), {}, nullptr);
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -107,7 +107,7 @@ int main(int argc, char** argv) {
             v.togglePlayPause();
             bool now_playing = v.isPlaying();
             lbl->setText(now_playing ? "⏸" : "▶");
-            if (now_playing) ssInhibit(); else ssUninhibit();
+            if (now_playing) idleHold(); else idleRelease();
         });
 
     // ── Stop button ───────────────────────────────────────────────────────────
@@ -120,7 +120,7 @@ int main(int argc, char** argv) {
             lbl->setText("▶");
             sl->setValue(0.0f);
             tc->setText("0:00");
-            ssUninhibit();
+            idleRelease();
         });
 
     // ── Volume slider ─────────────────────────────────────────────────────────
@@ -140,7 +140,7 @@ int main(int argc, char** argv) {
 
     video->setOnEndOfStream([lbl = play_label.get()]() {
         lbl->setText("▶");
-        ssUninhibit(); // playback ended — allow screen saver again
+        idleRelease(); // playback ended — the screen may go dark again
     });
 
     video->setOnOpened([td = time_dur_w.get(), title = title_w.get(),
@@ -158,7 +158,7 @@ int main(int argc, char** argv) {
         if (ok) {
             v.play();
             lbl->setText("⏸");
-            ssInhibit(); // suppress screen saver while video plays
+            idleHold(); // keep the screen on while video plays
             title->setText(name);
         } else {
             title->setText("Can't play " + name);
@@ -235,7 +235,7 @@ int main(int argc, char** argv) {
     return XApplication::Run(root, "/tmp/freebsdx.sock", /*sandboxed=*/false,
                               /*is_shell=*/false,
         [show_opened, pick_file, preload_path, video](XBusClient& xbus) {
-            g_xbus = &xbus; // enable ssInhibit/ssUninhibit calls
+            g_xbus = &xbus; // enable idleHold/idleRelease calls
             video->setBus(&xbus);   // its sound goes through the audio service
 
             // Register as default MIME handler for video/*
