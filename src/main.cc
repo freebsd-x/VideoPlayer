@@ -94,6 +94,7 @@ int main(int argc, char** argv) {
     // ── Seek slider ───────────────────────────────────────────────────────────
     auto seek_slider = std::make_shared<SliderWidget>(0.0f, 0.0f, 1.0f);
     seek_slider->setFlexGrow(1.0f);
+    seek_slider->setAccessibilityLabel("Position");
     seek_slider->setOnChanged([&v = *video, time_cur = time_cur_w](float frac) {
         double target = frac * v.duration();
         v.seek(target);
@@ -109,6 +110,7 @@ int main(int argc, char** argv) {
             lbl->setText(now_playing ? "⏸" : "▶");
             if (now_playing) idleHold(); else idleRelease();
         });
+    play_btn->setAccessibilityLabel("Play or pause");   // (its symbol says nothing to a screen reader)
 
     // ── Stop button ───────────────────────────────────────────────────────────
     auto stop_btn = std::make_shared<ButtonWidget>(
@@ -122,11 +124,13 @@ int main(int argc, char** argv) {
             tc->setText("0:00");
             idleRelease();
         });
+    stop_btn->setAccessibilityLabel("Stop");
 
     // ── Volume slider ─────────────────────────────────────────────────────────
     auto vol_icon   = std::make_shared<TextWidget>("🔊", 14.0f);
     auto vol_slider = std::make_shared<SliderWidget>(1.0f, 0.0f, 1.0f);
     vol_slider->setFixedSize(80.0f, 20.0f);
+    vol_slider->setAccessibilityLabel("Volume");
     vol_slider->setOnChanged([&v = *video](float val) {
         v.setVolume(val);
     });
