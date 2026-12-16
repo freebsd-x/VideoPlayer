@@ -8,11 +8,13 @@
 //   • Registers as MIME handler for video/* on first launch
 
 #include "xkit/widget.h"
+#include "xkit/app_settings.h"
 #include "xkit/application.h"
 #include "xkit/video_surface.h"
 #include "xkit/xbus_client.h"
 #include "xkit/file_dialog.h"
 #include "shared/protocol.h"
+#include <cmath>
 #include <memory>
 #include <string>
 #include <vector>
@@ -133,6 +135,7 @@ int main(int argc, char** argv) {
     vol_slider->setAccessibilityLabel("Volume");
     vol_slider->setOnChanged([&v = *video](float val) {
         v.setVolume(val);
+        AppSettings::save("volume", std::to_string(std::lround(val * 100.0f)));
     });
 
     // ── Position callback from decode thread ─────────────────────────────────
@@ -238,9 +241,14 @@ int main(int argc, char** argv) {
 
     return XApplication::Run(root, "/tmp/freebsdx.sock", /*sandboxed=*/false,
                               /*is_shell=*/false,
-        [show_opened, pick_file, preload_path, video](XBusClient& xbus) {
+        [show_opened, pick_file, preload_path, video, vol_slider](XBusClient& xbus) {
             g_xbus = &xbus; // enable idleHold/idleRelease calls
             video->setBus(&xbus);   // its sound goes through the audio service
+            AppSettings::load("volume", [video, vol_slider](const std::string& kept) {
+                const float v = static_cast<float>(std::clamp(std::atoi(kept.c_str()), 0, 100)) / 100.0f;
+                vol_slider->setValue(v);
+                video->setVolume(v);
+            });
 
             // Register as default MIME handler for video/*
             {
