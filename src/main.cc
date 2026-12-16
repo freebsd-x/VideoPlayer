@@ -1,285 +1,876 @@
-// VideoPlayer.xapp — Native video player for FreeBSD-X
+// VideoPlayer.xapp — films and clips.
 //
-// Features:
-//   • FFmpeg software decode (H.264, H.265, VP9, AV1, …) via XVideoSurface
-//   • Audio through AudioService SHM ring (44100 Hz stereo int16)
-//   • Transport controls: play/pause, seek slider, time display, volume
-//   • File open via argv[1], drag-and-drop ("text/uri-list"), or LaunchWithFile
-//   • Registers as MIME handler for video/* on first launch
+// Opens what the user picks, drops on it or opens from Files, and, once they've chosen the
+// folder their videos are in, lists those and goes on to the next one. Subtitles from
+// inside the video or a file beside it, its sound tracks, other speeds (the sound at its
+// own pitch), full screen, and each video carried on with where it was left.
 
-#include "xkit/widget.h"
+#include "subtitles.h"
+#include "video_view.h"
+
+#include "shared/protocol.h"
 #include "xkit/app_settings.h"
 #include "xkit/application.h"
-#include "xkit/video_surface.h"
-#include "xkit/xbus_client.h"
 #include "xkit/file_dialog.h"
-#include "shared/protocol.h"
-#include <cmath>
-#include <memory>
-#include <string>
-#include <vector>
-#include <cstring>
-#include <cstdlib>
-#include <iostream>
-#include <format>
+#include "xkit/folder_walk.h"
+#include "xkit/list_view.h"
+#include "xkit/media_file.h"
+#include "xkit/media_folder.h"
+#include "xkit/overlay.h"
+#include "xkit/video_decoder.h"
+#include "xkit/widget.h"
+#include "xkit/xbus_client.h"
+#include "xrender/font_manager.h"
+
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <format>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
 
 using namespace fbx::xkit;
 using namespace fbx::shared;
+using Clock = std::chrono::steady_clock;
+using fbx::xserver::UniqueFd;
 
-// XBus client pointer set in on_init — used by play/stop callbacks to
-// keep the screen on (no dimming, no locking) while video is playing.
-static XBusClient* g_xbus = nullptr;
+namespace {
 
-static void idleHold() {
-    if (g_xbus)
-        g_xbus->Call("com.freebsdx.Idle",
-                     static_cast<uint32_t>(IdleOpcode::Hold), {}, nullptr);
+constexpr float kTopH = 34, kControlsH = 96, kListW = 380;
+constexpr double kSpeeds[] = {0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0};
+constexpr Color kBar{0.12f, 0.12f, 0.14f, 1.0f}, kDim{0.7f, 0.7f, 0.7f, 1.0f}, kBright{0.95f, 0.95f, 0.95f, 1.0f};
+
+std::string fmtTime(double secs) {
+    const int s = static_cast<int>(std::max(0.0, secs)), h = s / 3600, m = s / 60 % 60;
+    return h > 0 ? std::format("{:d}:{:02d}:{:02d}", h, m, s % 60) : std::format("{:d}:{:02d}", m, s % 60);
 }
-static void idleRelease() {
-    if (g_xbus)
-        g_xbus->Call("com.freebsdx.Idle",
-                     static_cast<uint32_t>(IdleOpcode::Release), {}, nullptr);
+std::string nameOf(const std::string& path) { return path.substr(path.rfind('/') + 1); }
+std::string folderOf(const std::string& path) {
+    const size_t slash = path.rfind('/');
+    return slash == std::string::npos ? std::string{} : path.substr(0, slash);
 }
-
-// ── Helpers ───────────────────────────────────────────────────────────────────
-
-static std::string fmtTime(double secs) {
-    int s  = static_cast<int>(secs);
-    int h  = s / 3600; s %= 3600;
-    int m  = s / 60;   s %= 60;
-    if (h > 0)
-        return std::format("{:d}:{:02d}:{:02d}", h, m, s);
-    return std::format("{:d}:{:02d}", m, s);
+// A file's name, short enough for a button: its end is what tells them apart.
+std::string brief(const std::string& name) {
+    size_t from = name.size() > 22 ? name.size() - 20 : 0;
+    while (from > 0 && from < name.size() && (static_cast<unsigned char>(name[from]) & 0xC0) == 0x80) ++from;
+    return from ? "…" + name.substr(from) : name;
 }
-
-// Strip "file://" prefix and trim whitespace/newlines from a URI
-static std::string uriToPath(const std::string& uri) {
-    std::string p = uri;
+std::string uriToPath(std::string p) {
     if (p.starts_with("file://")) p = p.substr(7);
-    while (!p.empty() && (p.back() == '\n' || p.back() == '\r' || p.back() == ' '))
-        p.pop_back();
+    while (!p.empty() && (p.back() == '\n' || p.back() == '\r' || p.back() == ' ')) p.pop_back();
     return p;
 }
-
-static bool isVideoExtension(const std::string& path) {
-    static const char* exts[] = {
-        ".mp4", ".mkv", ".avi", ".mov", ".webm", ".flv",
-        ".m4v", ".mpg", ".mpeg", ".ts", ".wmv", nullptr
-    };
-    std::string lower = path;
-    std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
-    for (int i = 0; exts[i]; ++i)
-        if (lower.ends_with(exts[i])) return true;
-    return false;
+std::string trackName(const VideoDecoder::Track& t, size_t number, const char* what) {
+    static constexpr std::pair<const char*, const char*> kLanguages[] = {
+        {"kor", "한국어"}, {"ko", "한국어"}, {"eng", "English"}, {"en", "English"}, {"jpn", "日本語"}, {"ja", "日本語"},
+        {"chi", "中文"}, {"zho", "中文"}, {"zh", "中文"}, {"fre", "Français"}, {"fra", "Français"}, {"ger", "Deutsch"},
+        {"deu", "Deutsch"}, {"spa", "Español"}, {"ita", "Italiano"}, {"por", "Português"}, {"rus", "Русский"}};
+    std::string lang = t.language;
+    for (const auto& [code, name] : kLanguages) if (lang == code) { lang = name; break; }
+    if (!lang.empty() && !t.title.empty()) return lang + " (" + t.title + ")";
+    if (!lang.empty()) return lang;
+    return t.title.empty() ? std::string(what) + " " + std::to_string(number) : t.title;
 }
 
-// ── App ───────────────────────────────────────────────────────────────────────
+class App {
+public:
+    std::shared_ptr<Widget> build();
+    void start(XBusClient& bus, const std::string& first);
+    void frame();
+
+private:
+    // Playing
+    bool openFd(int fd, const std::string& name, const std::string& in_folder);
+    void openPicked(const std::string& dir);
+    void openFromFolder(const std::string& path);
+    void closeVideo();
+    void openSound();
+    void setPlaying(bool on);
+    void seekTo(double seconds, bool say = false);
+    void seekBy(double seconds) { if (decoder_) seekTo(decoder_->position() + seconds, true); }
+    void setVolume(float v);
+    void setSpeed(int which);
+    void step(int by);
+    void ended();
+    void report();
+    void note(const std::string& text) { note_->setText(text); note_until_ = Clock::now() + std::chrono::seconds(3); XApplication::requestFrame(); XApplication::wakeIn(3100); }
+    bool key(const InputMessage& m);
+
+    // Where each was left
+    std::string placeName() const;
+    void rememberPlace();
+    void findPlace();
+
+    // Subtitles
+    struct Choice { enum Kind { Off, Inside, Beside, Picked, Pick } kind; int stream = -1; std::string file; };
+    void offerSubtitles();
+    void chooseSubtitles(int which);
+    bool readSubtitles(int fd, const std::string& name);
+    void showSubtitle(const std::string& text);
+
+    // The folder
+    void haveFolder(MediaFolder::Got got, bool asked);
+    void scan();
+    void showList();
+
+    void layout(int w, int h);
+    void offerTracks();
+
+    XBusClient* bus_ = nullptr;
+    std::unique_ptr<VideoDecoder> decoder_;
+    std::string name_, path_;     // path_: in the folder, if it's from there
+    std::string opened_path_;     // its whole path, to tell that by
+    int64_t size_ = 0;
+    uint32_t stream_ = 0;         // the audio service's
+    uint64_t opened_ = 0;         // counts them, for answers that come late
+    bool holding_ = false;
+    bool ours_ = false;           // the desktop's media keys are for whoever played last
+    MediaPlayerState reported_{};
+    std::atomic<bool> ended_{false};
+    float volume_ = 1;
+    bool muted_ = false, play_next_ = false, want_subtitles_ = true;
+    int speed_ = 2;
+    Clock::time_point remembered_at_{}, moved_{}, note_until_{}, tapped_{};
+    float mouse_x_ = -1, mouse_y_ = -1;
+    std::vector<std::string> recent_;
+    bool list_open_ = true, controls_shown_ = true;
+
+    UniqueFd folder_;
+    std::string folder_name_;
+    std::vector<FoundFile> files_;
+    std::vector<std::string> beside_;   // subtitle files in the folder
+    std::atomic<bool> stop_scan_{false};
+    uint64_t scans_ = 0;
+
+    std::vector<Choice> choices_;
+    int chosen_ = 0;
+    std::vector<video::Cue> cues_;
+    std::mutex cue_mutex_;
+    std::vector<video::Cue> new_cues_;
+    std::vector<video::Cue> picked_;     // of a file the user opened
+    std::string shown_;
+    float shown_at_w_ = 0;
+
+    std::shared_ptr<video::VideoView> view_;
+    std::shared_ptr<TextWidget> title_, now_, length_, note_, list_note_, vol_icon_, play_label_;
+    std::shared_ptr<SliderWidget> seek_, volume_slider_;
+    std::shared_ptr<ButtonWidget> prev_, next_, full_, choose_;
+    std::shared_ptr<FlexRow> subs_box_, sound_box_, speed_box_, volume_box_, top_bar_;
+    std::shared_ptr<DropdownWidget> subs_;
+    std::shared_ptr<FlexColumn> controls_, subtitle_, list_panel_;
+    std::shared_ptr<ContainerWidget> note_box_;
+    std::shared_ptr<ScrollViewWidget> list_scroll_;
+    std::shared_ptr<ListViewWidget> list_;
+    std::shared_ptr<SwitchWidget> next_switch_;
+};
+
+// ── Playing ─────────────────────────────────────────────────────────────────────
+
+void App::closeVideo() {
+    if (!decoder_) return;
+    rememberPlace();
+    setPlaying(false);
+    if (stream_ && bus_)
+        bus_->Call("com.freebsdx.Audio", static_cast<uint32_t>(AudioOpcode::CloseStream),
+                   {reinterpret_cast<const uint8_t*>(&stream_), sizeof(stream_)}, nullptr);
+    stream_ = 0;
+    decoder_.reset();
+    ++opened_;
+    { std::lock_guard lk(cue_mutex_); new_cues_.clear(); }
+    cues_.clear();
+    view_->rgba.clear();
+    showSubtitle("");
+}
+
+bool App::openFd(int fd, const std::string& name, const std::string& in_folder) {
+    closeVideo();
+    auto d = std::make_unique<VideoDecoder>();
+    // (Both on the decoding thread.)
+    d->on_frame = [] { XApplication::requestFrame(); };
+    d->on_ended = [this] { ended_ = true; XApplication::requestFrame(); };
+    d->on_subtitle = [this](double from, double to, const std::string& text) {
+        std::lock_guard lk(cue_mutex_);
+        new_cues_.push_back({from, to, video::plainText(text)});
+    };
+    struct stat st{};
+    size_ = ::fstat(fd, &st) == 0 ? static_cast<int64_t>(st.st_size) : 0;
+    name_ = nameOf(name);
+    path_ = in_folder;
+    ended_ = false;
+    if (!d->open(fd, name_)) {
+        title_->setText("Can't play " + name_);
+        note("Can't play " + name_);
+        XApplication::setTitle("Video Player");
+        name_.clear();
+        length_->setText("0:00");
+        showList();
+        return false;
+    }
+    decoder_ = std::move(d);
+    ++opened_;
+    title_->setText(name_);
+    XApplication::setTitle(name_);
+    length_->setText(fmtTime(decoder_->duration()));
+    seek_->setValue(0);
+    decoder_->setRate(kSpeeds[speed_]);
+    decoder_->setVolume(muted_ ? 0 : volume_);
+    openSound();
+    offerTracks();
+    offerSubtitles();
+    list_open_ = false;
+    showList();
+    findPlace();
+    setPlaying(true);
+    return true;
+}
+
+void App::openSound() {
+    if (!bus_ || !decoder_->hasAudio()) return;
+    const int fd = decoder_->attachAudio();
+    if (fd < 0) return;
+    AudioStreamRequest req{};
+    req.sample_rate_ = 44100;
+    req.channels_ = 2;
+    req.bit_depth_ = 16;
+    req.buffer_size_ = static_cast<uint32_t>(decoder_->audioRingBytes());
+    req.flags_ = kAudioStreamClocked;
+    bus_->Call("com.freebsdx.Audio", static_cast<uint32_t>(AudioOpcode::OpenStream), {reinterpret_cast<const uint8_t*>(&req), sizeof(req)},
+               [this, mine = opened_](const XBusMessage& m) {
+                   uint32_t id = 0;
+                   std::memcpy(&id, m.payload_, sizeof(id));
+                   if (mine == opened_) stream_ = id;
+                   else if (id)   // (another was opened meanwhile)
+                       bus_->Call("com.freebsdx.Audio", static_cast<uint32_t>(AudioOpcode::CloseStream), {reinterpret_cast<const uint8_t*>(&id), sizeof(id)}, nullptr);
+               }, UniqueFd(fd));
+    decoder_->setMuted(false);
+}
+
+void App::setPlaying(bool on) {
+    if (!decoder_) return;
+    if (on) decoder_->play(); else decoder_->pause();
+    play_label_->setText(on ? "⏸" : "▶");
+    if (on != holding_ && bus_) {   // (the screen stays on while it plays)
+        holding_ = on;
+        bus_->Call("com.freebsdx.Idle", static_cast<uint32_t>(on ? IdleOpcode::Hold : IdleOpcode::Release), {}, nullptr);
+    }
+    if (!on) rememberPlace();
+    report();
+}
+
+// For the desktop's media panel, and so that its keys come here and not to the music.
+void App::report() {
+    if (!bus_ || !decoder_) return;
+    MediaPlayerState s{};
+    size_t n = std::min(name_.size(), sizeof(s.title_) - 1);
+    while (n > 0 && n < name_.size() && (static_cast<unsigned char>(name_[n]) & 0xC0) == 0x80) --n;
+    std::memcpy(s.title_, name_.data(), n);
+    s.position_ms_ = static_cast<uint32_t>(std::max(0.0, decoder_->position()) * 1000);
+    s.duration_ms_ = static_cast<uint32_t>(std::max(0.0, decoder_->duration()) * 1000);
+    s.volume_ = static_cast<uint32_t>(std::lround(volume_ * 100));
+    s.is_playing_ = decoder_->playing() ? 1 : 0;
+    reported_ = s;
+    bus_->Call("com.freebsdx.MediaPlayer", static_cast<uint32_t>(MediaPlayerOpcode::ReportState), {reinterpret_cast<const uint8_t*>(&s), sizeof(s)}, nullptr);
+}
+
+void App::seekTo(double s, bool say) {
+    if (!decoder_) return;
+    const double d = decoder_->duration();
+    s = std::clamp(s, 0.0, d > 0 ? std::max(0.0, d - 0.05) : 1e9);
+    decoder_->seek(s);
+    ended_ = false;
+    now_->setText(fmtTime(s));
+    if (d > 0) seek_->setValue(static_cast<float>(s / d));
+    if (say) note(fmtTime(s) + (d > 0 ? " / " + fmtTime(d) : ""));
+}
+
+void App::setVolume(float v) {
+    volume_ = std::clamp(v, 0.0f, 1.0f);
+    muted_ = false;
+    vol_icon_->setText(volume_ > 0 ? "🔊" : "🔇");
+    volume_slider_->setValue(volume_);
+    if (decoder_) decoder_->setVolume(volume_);
+    AppSettings::save("volume", std::to_string(std::lround(volume_ * 100)));
+}
+
+void App::setSpeed(int which) {
+    speed_ = std::clamp(which, 0, static_cast<int>(std::size(kSpeeds)) - 1);
+    if (decoder_) decoder_->setRate(kSpeeds[speed_]);
+}
+
+// The next one, or the one before, of those in the same folder.
+void App::step(int by) {
+    if (path_.empty()) return;
+    const auto at = std::find_if(files_.begin(), files_.end(), [&](const FoundFile& f) { return f.path == path_; });
+    if (at == files_.end()) return;
+    const auto i = (at - files_.begin()) + by;
+    if (i < 0 || i >= static_cast<std::ptrdiff_t>(files_.size())) return;
+    const auto& to = files_[static_cast<size_t>(i)];
+    if (folderOf(to.path) == folderOf(path_)) openFromFolder(to.path);
+}
+
+void App::ended() {
+    setPlaying(false);
+    AppSettings::save(placeName(), "");
+    seek_->setValue(1);
+    if (play_next_) step(1);
+}
+
+// ── Where each was left ─────────────────────────────────────────────────────────
+// By its name and size, so it's found again wherever it's opened from; of the last twenty.
+
+std::string App::placeName() const {
+    uint64_t h = 14695981039346656037ull;
+    for (const char c : name_ + "/" + std::to_string(size_)) h = (h ^ static_cast<unsigned char>(c)) * 1099511628211ull;
+    return std::format("at.{:08x}", static_cast<uint32_t>(h ^ (h >> 32)));
+}
+
+void App::rememberPlace() {
+    if (!decoder_ || name_.empty()) return;
+    remembered_at_ = Clock::now();
+    const double at = decoder_->position(), all = decoder_->duration();
+    const std::string key = placeName();
+    const bool worth = all > 120 && at > 20 && at < all - std::max(20.0, all * 0.04);
+    if (!worth) { AppSettings::save(key, ""); return; }
+    AppSettings::save(key, std::to_string(static_cast<int>(at)));
+    if (!recent_.empty() && recent_.front() == key) return;
+    std::erase(recent_, key);
+    recent_.insert(recent_.begin(), key);
+    while (recent_.size() > 18) { AppSettings::save(recent_.back(), ""); recent_.pop_back(); }
+    std::string all_keys;
+    for (const auto& k : recent_) all_keys += (all_keys.empty() ? "" : " ") + k.substr(3);
+    AppSettings::save("recent", all_keys);
+}
+
+void App::findPlace() {
+    AppSettings::load(placeName(), [this, mine = opened_](const std::string& v) {
+        const int at = std::atoi(v.c_str());
+        if (mine != opened_ || !decoder_ || at <= 0 || at >= decoder_->duration()) return;
+        seekTo(at);
+        note("Going on from " + fmtTime(at) + ". Press 0 to start over.");
+    });
+}
+
+// ── Subtitles and tracks ────────────────────────────────────────────────────────
+
+void App::offerTracks() {
+    sound_box_->clearChildren();
+    const auto& tracks = decoder_->audioTracks();
+    if (tracks.size() < 2) return;
+    std::vector<std::string> names;
+    int at = 0;
+    for (size_t i = 0; i < tracks.size(); ++i) {
+        names.push_back(trackName(tracks[i], i + 1, "Sound"));
+        if (tracks[i].stream == decoder_->audioTrack()) at = static_cast<int>(i);
+    }
+    auto d = std::make_shared<DropdownWidget>(names, at, [this](int i) {
+        if (decoder_ && i >= 0 && static_cast<size_t>(i) < decoder_->audioTracks().size()) decoder_->setAudioTrack(decoder_->audioTracks()[static_cast<size_t>(i)].stream);
+    });
+    d->setAccessibilityLabel("Sound track");
+    sound_box_->addChild(d);
+}
+
+void App::offerSubtitles() {
+    choices_ = {{Choice::Off}};
+    std::vector<std::string> names{"No Subtitles"};
+    if (!path_.empty()) {
+        std::vector<std::string> here;
+        const std::string dir = folderOf(path_);
+        for (const auto& b : beside_) if (folderOf(b) == dir) here.push_back(nameOf(b));
+        for (const auto& n : video::subtitlesFor(name_, here)) {
+            choices_.push_back({Choice::Beside, -1, dir.empty() ? n : dir + "/" + n});
+            names.push_back(brief(n));
+        }
+    }
+    size_t k = 0;
+    for (const auto& t : decoder_->subtitleTracks()) {
+        choices_.push_back({Choice::Inside, t.stream, {}});
+        names.push_back(trackName(t, ++k, "Subtitles"));
+    }
+    choices_.push_back({Choice::Pick});
+    names.push_back("Open a File…");
+    chosen_ = 0;
+    subs_box_->clearChildren();
+    subs_ = std::make_shared<DropdownWidget>(names, 0, [this](int i) {
+        chooseSubtitles(i);
+        if (i >= 0 && static_cast<size_t>(i) < choices_.size() && choices_[static_cast<size_t>(i)].kind != Choice::Pick) {
+            want_subtitles_ = i != 0;
+            AppSettings::save("subtitles", want_subtitles_ ? "1" : "0");
+        }
+    });
+    subs_->setAccessibilityLabel("Subtitles");
+    subs_box_->addChild(subs_);
+    if (want_subtitles_ && choices_.size() > 2) chooseSubtitles(1);
+}
+
+void App::chooseSubtitles(int which) {
+    if (!decoder_ || which < 0 || static_cast<size_t>(which) >= choices_.size()) return;
+    const Choice c = choices_[static_cast<size_t>(which)];
+    if (c.kind == Choice::Pick) {
+        subs_->setSelected(chosen_);
+        XFileDialog::pickToOpen(*bus_, "Open Subtitles", path_.empty() || folder_name_.empty() ? "" : folder_name_ + "/" + folderOf(path_),
+            [this, mine = opened_](XFileDialog::Picked p) {
+                if (p.cancelled || mine != opened_) return;
+                if (!p.fd) return note("Couldn't open that file: " + p.error);
+                if (!readSubtitles(p.fd.get(), nameOf(p.path))) return;
+                decoder_->setSubtitleTrack(-1);
+                // It's one of the choices from now on.
+                auto names = subs_->options();
+                names.insert(names.end() - 1, brief(nameOf(p.path)));
+                choices_.insert(choices_.end() - 1, Choice{Choice::Picked, -1, {}});
+                chosen_ = static_cast<int>(choices_.size()) - 2;
+                picked_ = cues_;
+                auto again = std::make_shared<DropdownWidget>(names, chosen_, subs_->onChange());
+                again->setAccessibilityLabel("Subtitles");
+                subs_box_->clearChildren();
+                subs_ = again;
+                subs_box_->addChild(subs_);
+            });
+        return;
+    }
+    decoder_->setSubtitleTrack(c.kind == Choice::Inside ? c.stream : -1);
+    { std::lock_guard lk(cue_mutex_); new_cues_.clear(); }
+    cues_.clear();
+    if (c.kind == Choice::Beside) {
+        const UniqueFd fd(folder_ ? ::openat(folder_.get(), c.file.c_str(), O_RDONLY | O_CLOEXEC) : -1);
+        if (!fd) { note("Couldn't open " + nameOf(c.file)); which = 0; }
+        else if (!readSubtitles(fd.get(), nameOf(c.file))) which = 0;
+    } else if (c.kind == Choice::Picked) cues_ = picked_;
+    chosen_ = which;
+    subs_->setSelected(which);
+}
+
+bool App::readSubtitles(int fd, const std::string& name) {
+    std::string bytes;
+    if (!readAllFd(fd, bytes, 8u << 20)) { note("Couldn't read " + name); return false; }
+    auto cues = video::parseSubtitles(bytes);
+    if (cues.empty()) { note("There are no subtitles to be read in " + name); return false; }
+    cues_ = std::move(cues);
+    return true;
+}
+
+void App::showSubtitle(const std::string& text) {
+    int w = 0, h = 0;
+    XApplication::windowSize(w, h);
+    if (text == shown_ && shown_at_w_ == static_cast<float>(w)) return;
+    shown_ = text;
+    shown_at_w_ = static_cast<float>(w);
+    subtitle_->clearChildren();
+    if (text.empty()) return;
+    const float size = std::clamp(static_cast<float>(h) / 24.0f, 16.0f, 48.0f), room = static_cast<float>(w) * 0.86f;
+    auto line = [&](const std::string& s) {
+        auto t = std::make_shared<TextWidget>(s, size);
+        t->setColor(Color{1, 1, 1, 1});
+        t->setPadding(4);
+        t->setBackgroundColor(Color{0, 0, 0, 0.62f});
+        t->setKeepColors(true);
+        subtitle_->addChild(t);
+    };
+    for (size_t at = 0; at <= text.size();) {
+        const size_t end = std::min(text.find('\n', at), text.size());
+        std::string rest = text.substr(at, end - at);
+        at = end + 1;
+        // One too long for the window: over several lines, at its spaces.
+        while (!rest.empty()) {
+            size_t fit = rest.size();
+            while (fbx::xrender::FontManager::measureText(rest.substr(0, fit), size) > room) {
+                const size_t space = rest.rfind(' ', fit - 1);
+                if (space != std::string::npos && space > 0 && space < fit) { fit = space; continue; }
+                fit = fit * 3 / 4;
+                while (fit > 1 && (static_cast<unsigned char>(rest[fit]) & 0xC0) == 0x80) --fit;
+                if (fit <= 1) break;
+            }
+            line(rest.substr(0, std::max<size_t>(fit, 1)));
+            rest.erase(0, std::max<size_t>(fit, 1));
+            while (!rest.empty() && rest.front() == ' ') rest.erase(0, 1);
+        }
+    }
+}
+
+// ── The folder ──────────────────────────────────────────────────────────────────
+
+void App::haveFolder(MediaFolder::Got got, bool asked) {
+    if (got.cancelled) return;
+    if (!got.fd) {
+        if (!got.error.empty()) { if (asked) note(got.error); list_note_->setText(got.error); }
+        showList();
+        return;
+    }
+    folder_ = std::move(got.fd);
+    folder_name_ = got.folder;
+    scan();
+}
+
+void App::scan() {
+    const int fd = ::openat(folder_.get(), ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return;
+    list_note_->setText("Looking for videos…");
+    std::thread([this, fd, mine = ++scans_] {
+        const UniqueFd dir(fd);
+        auto found = std::make_shared<std::vector<FoundFile>>(walkFolder(dir.get(), [](std::string_view n) { return video::isVideo(n) || video::isSubtitle(n); }, 20000, &stop_scan_));
+        XApplication::post([this, found, mine] {
+            if (mine != scans_) return;
+            files_.clear();
+            beside_.clear();
+            for (auto& f : *found) {
+                if (video::isVideo(f.path)) files_.push_back(std::move(f));
+                else beside_.push_back(std::move(f.path));
+            }
+            // One opened from Files or the picker that's in here: it has neighbours.
+            if (decoder_ && path_.empty() && opened_path_.starts_with(folder_name_ + "/")) {
+                const std::string rel = opened_path_.substr(folder_name_.size() + 1);
+                if (std::any_of(files_.begin(), files_.end(), [&](const FoundFile& f) { return f.path == rel; })) {
+                    path_ = rel;
+                    if (chosen_ == 0) offerSubtitles();
+                }
+            }
+            std::vector<ListRow> rows;
+            for (const auto& f : files_) rows.push_back({nameOf(f.path), ListRow::Icon::File, folderOf(f.path)});
+            list_->setRows(std::move(rows));
+            showList();
+        });
+    }).detach();
+}
+
+void App::showList() {
+    const bool none = !folder_;
+    if (none && list_note_->text().empty()) list_note_->setText("Choose the folder your videos are in to see them here. This app may then read that folder, and change nothing in it.");
+    else if (!none) list_note_->setText(files_.empty() ? "No videos in " + folder_name_ : nameOf(folder_name_) + ": " + std::to_string(files_.size()) + (files_.size() == 1 ? " video" : " videos"));
+    choose_->setText(none ? "Choose Folder…" : "Change Folder…");
+    list_panel_->setVisibility(list_open_ && !XApplication::isFullscreen());
+    const bool can = !path_.empty();
+    prev_->setDisabled(!can);
+    next_->setDisabled(!can);
+    size_t at = ListViewWidget::kNone;
+    for (size_t i = 0; i < files_.size(); ++i) if (files_[i].path == path_) at = i;
+    list_->setCurrent(at);
+    XApplication::requestFrame();
+}
+
+void App::openFromFolder(const std::string& path) {
+    const UniqueFd fd(folder_ ? ::openat(folder_.get(), path.c_str(), O_RDONLY | O_CLOEXEC) : -1);
+    if (!fd) { note("Couldn't open " + nameOf(path)); return; }
+    opened_path_ = folder_name_ + "/" + path;
+    openFd(fd.get(), path, path);
+}
+
+void App::openPicked(const std::string& dir) {
+    if (!bus_) return;
+    XFileDialog::pickToOpen(*bus_, "Open Video", dir, [this](XFileDialog::Picked p) {
+        if (p.cancelled) return;
+        if (!p.fd) return note("Couldn't open that file: " + p.error);
+        opened_path_ = p.path;
+        const bool ours = folder_ && p.path.starts_with(folder_name_ + "/");
+        openFd(p.fd.get(), p.path, ours ? p.path.substr(folder_name_.size() + 1) : "");
+    });
+}
+
+// ── Keys, the pointer, and what's shown when ────────────────────────────────────
+
+bool App::key(const InputMessage& m) {
+    if (m.type_ != InputEventType::KeyPress || m.value_b_ == 0 || (m.modifiers_ & (2u | 4u | 8u)) || !OverlayManager::instance().empty()) return false;
+    std::string role;
+    if (const auto f = XApplication::getFocusedElement()) role = f->getSemanticTree().role;
+    const bool arrows = role != "Slider" && !(list_panel_->isVisible() && !decoder_);
+    switch (m.value_a_) {
+    case 57: case 25: if (role == "Button" && m.value_a_ == 57) return false; setPlaying(decoder_ && !decoder_->playing()); return true;   // Space, P
+    case 105: if (!arrows) return false; seekBy(m.modifiers_ & 1u ? -60 : -10); return true;
+    case 106: if (!arrows) return false; seekBy(m.modifiers_ & 1u ? 60 : 10); return true;
+    case 103: if (!arrows) return false; setVolume(volume_ + 0.05f); note(std::format("Volume {}%", std::lround(volume_ * 100))); return true;
+    case 108: if (!arrows) return false; setVolume(volume_ - 0.05f); note(std::format("Volume {}%", std::lround(volume_ * 100))); return true;
+    case 11: seekTo(0, true); return true;                                                  // 0
+    case 33: XApplication::setFullscreen(!XApplication::isFullscreen()); return true;       // F
+    case 1:                                                                                 // Esc
+        if (!XApplication::isFullscreen()) return false;
+        XApplication::setFullscreen(false);
+        return true;
+    case 50:                                                                                // M
+        muted_ = !muted_;
+        if (decoder_) decoder_->setVolume(muted_ ? 0 : volume_);
+        vol_icon_->setText(muted_ ? "🔇" : "🔊");
+        note(muted_ ? "Sound off" : "Sound on");
+        return true;
+    case 49: step(1); return true;                                                          // N
+    case 48: step(-1); return true;                                                         // B
+    case 31:                                                                                // S
+        if (!decoder_ || choices_.size() < 3) return true;
+        chooseSubtitles(chosen_ == 0 ? 1 : 0);
+        note(chosen_ == 0 ? "No subtitles" : subs_->selectedLabel());
+        return true;
+    default: return false;
+    }
+}
+
+void App::layout(int w, int h) {
+    const auto width = static_cast<float>(w), height = static_cast<float>(h);
+    const bool full = XApplication::isFullscreen();
+    // In full screen the controls come with the pointer, and go when it's left alone.
+    float x = 0, y = 0;
+    XApplication::cursorPosition(x, y);
+    const auto now = Clock::now();
+    if (x != mouse_x_ || y != mouse_y_) { mouse_x_ = x; mouse_y_ = y; moved_ = now; if (full) XApplication::wakeIn(3100); }
+    const bool paused = !decoder_ || !decoder_->playing();
+    controls_shown_ = !full || paused || !OverlayManager::instance().empty() || now - moved_ < std::chrono::seconds(3);
+    controls_->setVisibility(controls_shown_);
+    top_bar_->setVisibility(!full);
+    controls_->setFixedSize(width, kControlsH);
+    top_bar_->setFixedSize(width, kTopH);
+    view_->clear_top = full ? 0 : kTopH;
+    view_->clear_bottom = full ? 0 : kControlsH;
+    subtitle_->setFixedSize(width, 0);
+    subtitle_->setMargin(0, 0, controls_shown_ ? kControlsH + 14 : height * 0.045f, 0);
+    list_panel_->setFixedSize(std::min(kListW, width), std::max(60.0f, height - kTopH - kControlsH));
+    list_panel_->setMargin(kTopH, 0, 0, 0);
+    note_box_->setMargin(full ? 24 : kTopH + 14, 0, 0, list_panel_->isVisible() ? std::min(kListW, width) + 16 : 20);
+    note_box_->setVisibility(!note_->text().empty() && now < note_until_);
+    if (const bool room = width >= 900; room == volume_box_->children().empty()) {   // (the arrow keys still do it)
+        if (room) volume_box_->addChild(volume_slider_); else volume_box_->clearChildren();
+    }
+    full_->setText(full ? "Leave" : "Full Screen");
+}
+
+void App::frame() {
+    int w = 0, h = 0;
+    XApplication::windowSize(w, h);
+    layout(w, h);
+    if (!decoder_) return;
+    (void)decoder_->frame(view_->version, view_->rgba, view_->width, view_->height);
+    if (ended_.exchange(false)) { ended(); if (!decoder_) return; }
+    {
+        std::lock_guard lk(cue_mutex_);
+        for (auto& c : new_cues_) video::addCue(cues_, std::move(c));
+        new_cues_.clear();
+    }
+    const double at = decoder_->position(), all = decoder_->duration();
+    if (decoder_->playing()) {
+        now_->setText(fmtTime(at));
+        if (all > 0) seek_->setValue(static_cast<float>(std::min(1.0, at / all)));
+        if (Clock::now() - remembered_at_ > std::chrono::seconds(10)) rememberPlace();
+    }
+    showSubtitle(cues_.empty() ? std::string{} : video::shownAt(cues_, at));
+}
+
+// ── The window ──────────────────────────────────────────────────────────────────
+
+std::shared_ptr<Widget> App::build() {
+    const auto text = [](const char* s, float size, Color c) {
+        auto t = std::make_shared<TextWidget>(s, size);
+        t->setColor(c);
+        return t;
+    };
+    const auto button = [](const char* label, const char* name, std::function<void()> press) {
+        auto b = std::make_shared<ButtonWidget>(label, std::move(press));
+        b->setPadding(9);
+        if (name) b->setAccessibilityLabel(name);   // (its symbol says nothing to a screen reader)
+        return b;
+    };
+
+    view_ = std::make_shared<video::VideoView>();
+    auto tap = std::make_shared<GestureDetectorWidget>(view_, [this](float, float) {
+        if (!decoder_) return;
+        // Twice: full screen (and playing, or not, as it was).
+        const auto now = Clock::now();
+        const bool twice = now - tapped_ < std::chrono::milliseconds(350);
+        tapped_ = twice ? Clock::time_point{} : now;
+        setPlaying(!decoder_->playing());
+        if (twice) XApplication::setFullscreen(!XApplication::isFullscreen());
+    });
+
+    title_ = text("No video open", 13, kDim);
+    auto videos = button("Videos", "Show or hide the list of videos", [this] { list_open_ = !list_open_; showList(); });
+    videos->setPadding(6);
+    top_bar_ = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{videos, title_});
+    top_bar_->setGap(12);
+    top_bar_->setPadding(4);
+    top_bar_->setCrossAxisAlignment(CrossAxisAlignment::Center);
+    top_bar_->setBackgroundColor(Color{0.08f, 0.08f, 0.10f, 1.0f});
+
+    now_ = text("0:00", 12, kBright);
+    length_ = text("0:00", 12, kBright);
+    seek_ = std::make_shared<SliderWidget>(0.0f, 0.0f, 1.0f);
+    seek_->setFlexGrow(1);
+    seek_->setAccessibilityLabel("Position");
+    seek_->setOnChanged([this](float f) { if (decoder_) seekTo(f * decoder_->duration()); });
+    auto line = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{now_, seek_, length_});
+    line->setGap(10);
+    line->setCrossAxisAlignment(CrossAxisAlignment::Center);
+
+    play_label_ = std::make_shared<TextWidget>("▶", 18.0f);
+    auto play = std::make_shared<ButtonWidget>(play_label_, [this] { if (decoder_) setPlaying(!decoder_->playing()); else openPicked(""); });
+    play->setAccessibilityLabel("Play or pause");
+    prev_ = button("|◀", "The video before this one", [this] { step(-1); });
+    next_ = button("▶|", "The next video", [this] { step(1); });
+    vol_icon_ = std::make_shared<TextWidget>("🔊", 14.0f);
+    volume_slider_ = std::make_shared<SliderWidget>(1.0f, 0.0f, 1.0f);
+    volume_slider_->setFixedSize(90, 20);
+    volume_slider_->setAccessibilityLabel("Volume");
+    volume_slider_->setOnChanged([this](float v) { setVolume(v); });
+    volume_box_ = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{volume_slider_});
+    std::vector<std::string> speeds;
+    for (const double s : kSpeeds) speeds.push_back(std::format("{:g}×", s));
+    auto speed = std::make_shared<DropdownWidget>(speeds, speed_, [this](int i) { setSpeed(i); });
+    speed->setAccessibilityLabel("Speed");
+    speed_box_ = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{speed});
+    subs_box_ = std::make_shared<FlexRow>();
+    sound_box_ = std::make_shared<FlexRow>();
+    full_ = button("Full Screen", nullptr, [] { XApplication::setFullscreen(!XApplication::isFullscreen()); });
+    auto space = std::make_shared<Spacer>(0, 0, true);
+    auto row = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{
+        button("Open…", nullptr, [this] { openPicked(""); }), prev_, button("−10", "Back ten seconds", [this] { seekBy(-10); }), play,
+        button("+10", "On ten seconds", [this] { seekBy(10); }), next_, vol_icon_, volume_box_, space, speed_box_, sound_box_, subs_box_, full_});
+    row->setGap(8);
+    row->setCrossAxisAlignment(CrossAxisAlignment::Center);
+    controls_ = std::make_shared<FlexColumn>(std::vector<std::shared_ptr<Widget>>{line, row});
+    controls_->setGap(6);
+    controls_->setPadding(10);
+    controls_->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
+    controls_->setBackgroundColor(Color{kBar.r, kBar.g, kBar.b, 0.94f});
+    controls_->setStackAnchor(StackAnchor::BottomLeft);
+
+    subtitle_ = std::make_shared<FlexColumn>();
+    subtitle_->setCrossAxisAlignment(CrossAxisAlignment::Center);
+    subtitle_->setGap(1);
+    subtitle_->setStackAnchor(StackAnchor::BottomLeft);
+
+    note_ = text("", 15, Color{1, 1, 1, 1});
+    note_box_ = std::make_shared<ContainerWidget>(note_);
+    note_box_->setPadding(10);
+    note_box_->setBorderRadius(8);
+    note_box_->setBackgroundColor(Color{0, 0, 0, 0.72f});
+    note_box_->setKeepColors(true);
+    note_box_->setVisibility(false);
+
+    list_ = std::make_shared<ListViewWidget>();
+    list_->setPlain(true);
+    list_->setAccessibilityLabel("Videos");
+    list_->setOnOpen([this](size_t i) { if (i < files_.size()) openFromFolder(files_[i].path); });
+    list_scroll_ = std::make_shared<ScrollViewWidget>(list_);
+    list_scroll_->setFlexGrow(1);
+    list_note_ = text("", 12, kDim);
+    choose_ = button("Choose Folder…", nullptr, [this] { if (bus_) MediaFolder::choose(*bus_, [this](MediaFolder::Got g) { haveFolder(std::move(g), true); }); });
+    auto next_switch = std::make_shared<SwitchWidget>(false, [this](bool on) { play_next_ = on; AppSettings::save("next", on ? "1" : "0"); });
+    next_switch->setAccessibilityLabel("Go on to the next video by itself");
+    next_switch_ = next_switch;
+    auto next_row = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{next_switch, text("Go on to the next by itself", 12, kDim)});
+    next_row->setGap(8);
+    next_row->setCrossAxisAlignment(CrossAxisAlignment::Center);
+    list_panel_ = std::make_shared<FlexColumn>(std::vector<std::shared_ptr<Widget>>{choose_, list_note_, list_scroll_, next_row});
+    list_panel_->setGap(8);
+    list_panel_->setPadding(10);
+    list_panel_->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
+    list_panel_->setBackgroundColor(Color{0.10f, 0.10f, 0.12f, 0.97f});
+
+    auto root = std::make_shared<StackWidget>(std::vector<std::shared_ptr<Widget>>{tap, subtitle_, list_panel_, note_box_, controls_, top_bar_});
+    prev_->setDisabled(true);
+    next_->setDisabled(true);
+    XApplication::setOnShortcut([this](const InputMessage& m) { return key(m); });
+    XApplication::setOnFrame([this] { frame(); });
+    XApplication::setOnCloseRequest([this] {
+        closeVideo();
+        AppSettings::flush();
+        XApplication::closeWindow();
+    });
+    return root;
+}
+
+void App::start(XBusClient& bus, const std::string& first) {
+    bus_ = &bus;
+    XApplication::setTitle("Video Player");
+    XApplication::setOnFullscreen([this](bool) { moved_ = Clock::now(); XApplication::wakeIn(3100); showList(); });
+    AppSettings::load("volume", [this](const std::string& v) { setVolume(static_cast<float>(std::clamp(std::atoi(v.c_str()), 0, 100)) / 100.0f); });
+    AppSettings::load("subtitles", [this](const std::string& v) { want_subtitles_ = v != "0"; if (!want_subtitles_ && decoder_) chooseSubtitles(0); });
+    AppSettings::load("next", [this](const std::string& v) { play_next_ = v == "1"; next_switch_->setValue(play_next_); });
+    AppSettings::load("recent", [this](const std::string& v) {
+        std::vector<std::string> keys;
+        for (size_t at = 0; at < v.size(); at += 9) keys.push_back("at." + v.substr(at, 8));
+        for (auto& k : keys) if (k.size() == 11 && std::find(recent_.begin(), recent_.end(), k) == recent_.end()) recent_.push_back(k);
+    });
+    MimeSetDefaultRequest req{};
+    std::strncpy(req.mime_type_, "video/*", sizeof(req.mime_type_) - 1);
+    std::strncpy(req.app_id_, "com.freebsdx.videoplayer", sizeof(req.app_id_) - 1);
+    bus.Call("com.freebsdx.MIME", static_cast<uint32_t>(MimeOpcode::SetDefaultHandler), {reinterpret_cast<const uint8_t*>(&req), sizeof(req)}, nullptr);
+
+    bus.OnBroadcast([this](const XBusMessage& m) {
+        if (MediaFolder::isRevoked(m)) {
+            if (!path_.empty()) closeVideo();
+            path_.clear();
+            folder_ = UniqueFd{};
+            folder_name_.clear();
+            files_.clear();
+            beside_.clear();
+            ++scans_;
+            list_->setRows({});
+            list_note_->setText("The folder was taken back in Settings.");
+            list_open_ = true;
+            showList();
+        }
+        // The keyboard's and the desktop's play, pause and next.
+        if (std::strcmp(m.service_name_, "com.freebsdx.MediaPlayer") != 0) return;
+        using Op = MediaPlayerOpcode;
+        const auto op = static_cast<Op>(m.opcode_);
+        if (op == Op::StateChanged) {
+            MediaPlayerState s{};
+            std::memcpy(&s, m.payload_, sizeof(s));
+            ours_ = std::strncmp(s.title_, reported_.title_, sizeof(s.title_)) == 0 && s.duration_ms_ == reported_.duration_ms_;
+            return;
+        }
+        if (!ours_ || !decoder_) return;
+        uint32_t v = 0;
+        std::memcpy(&v, m.payload_, sizeof(v));
+        if (op == Op::Play) setPlaying(true);
+        else if (op == Op::Pause || op == Op::Stop || (op == Op::MediaKey && v == 1)) setPlaying(false);
+        else if (op == Op::MediaKey && v == 0) setPlaying(!decoder_->playing());
+        else if (op == Op::Next || (op == Op::MediaKey && v == 2)) step(1);
+        else if (op == Op::Previous || (op == Op::MediaKey && v == 3)) step(-1);
+        else if (op == Op::Seek) seekTo(v / 1000.0);
+        else if (op == Op::SetVolume) setVolume(static_cast<float>(std::min(v, 100u)) / 100.0f);
+    });
+
+    // A file dragged out of Files comes open. From elsewhere it's a path this sandbox can't
+    // open: ask through the picker, starting in its folder.
+    XApplication::setOnDrop("text/uri-list", [this](float, float, const std::string& data) {
+        const std::string path = uriToPath(data);
+        const auto fd = XApplication::takeDroppedFile();
+        if (video::isSubtitle(nameOf(path)) && fd && decoder_) {
+            decoder_->setSubtitleTrack(-1);
+            (void)readSubtitles(fd.get(), nameOf(path));
+            return;
+        }
+        if (path.empty() || !video::isVideo(nameOf(path))) return;
+        if (!fd) return openPicked(folderOf(path));
+        opened_path_ = path;
+        openFd(fd.get(), path, folder_ && path.starts_with(folder_name_ + "/") ? path.substr(folder_name_.size() + 1) : "");
+    });
+
+    MediaFolder::open(bus, [this](MediaFolder::Got g) { haveFolder(std::move(g), false); });
+    showList();
+    // (This runs before the sandbox starts, so a path still opens.)
+    if (!first.empty()) {
+        const UniqueFd fd(::open(first.c_str(), O_RDONLY | O_CLOEXEC));
+        opened_path_ = first;
+        if (fd) openFd(fd.get(), first, "");
+        else note("Couldn't open " + nameOf(first));
+    }
+}
+
+}  // namespace
 
 int main(int argc, char** argv) {
-    // 1024 × 640: 16:10 letterbox-friendly default
-    constexpr uint32_t kVidW = 960, kVidH = 540;
-    constexpr float kCtrlH = 88.0f;
-
-    auto video = std::make_shared<XVideoSurface>(kVidW, kVidH);
-
-    // ── Status / title label ──────────────────────────────────────────────────
-    auto title_w = std::make_shared<TextWidget>("No file loaded", 13.0f);
-    title_w->setColor(Color{0.7f, 0.7f, 0.7f, 1.0f});
-
-    // ── Time labels ───────────────────────────────────────────────────────────
-    auto time_cur_w = std::make_shared<TextWidget>("0:00", 12.0f);
-    auto time_dur_w = std::make_shared<TextWidget>("0:00", 12.0f);
-    time_cur_w->setColor(Color{0.85f, 0.85f, 0.85f, 1.0f});
-    time_dur_w->setColor(Color{0.85f, 0.85f, 0.85f, 1.0f});
-
-    // ── Seek slider ───────────────────────────────────────────────────────────
-    auto seek_slider = std::make_shared<SliderWidget>(0.0f, 0.0f, 1.0f);
-    seek_slider->setFlexGrow(1.0f);
-    seek_slider->setAccessibilityLabel("Position");
-    seek_slider->setOnChanged([&v = *video, time_cur = time_cur_w](float frac) {
-        double target = frac * v.duration();
-        v.seek(target);
-        time_cur->setText(fmtTime(target));
-    });
-
-    // ── Play / Pause button ───────────────────────────────────────────────────
-    auto play_label = std::make_shared<TextWidget>("▶", 18.0f);
-    auto play_btn   = std::make_shared<ButtonWidget>(play_label,
-        [&v = *video, lbl = play_label]() {
-            v.togglePlayPause();
-            bool now_playing = v.isPlaying();
-            lbl->setText(now_playing ? "⏸" : "▶");
-            if (now_playing) idleHold(); else idleRelease();
-        });
-    play_btn->setAccessibilityLabel("Play or pause");   // (its symbol says nothing to a screen reader)
-
-    // ── Stop button ───────────────────────────────────────────────────────────
-    auto stop_btn = std::make_shared<ButtonWidget>(
-        std::make_shared<TextWidget>("⏹", 18.0f),
-        [&v = *video, lbl = play_label, sl = seek_slider,
-         tc = time_cur_w]() {
-            v.seek(0.0);
-            v.pause();
-            lbl->setText("▶");
-            sl->setValue(0.0f);
-            tc->setText("0:00");
-            idleRelease();
-        });
-    stop_btn->setAccessibilityLabel("Stop");
-
-    // ── Volume slider ─────────────────────────────────────────────────────────
-    auto vol_icon   = std::make_shared<TextWidget>("🔊", 14.0f);
-    auto vol_slider = std::make_shared<SliderWidget>(1.0f, 0.0f, 1.0f);
-    vol_slider->setFixedSize(80.0f, 20.0f);
-    vol_slider->setAccessibilityLabel("Volume");
-    vol_slider->setOnChanged([&v = *video](float val) {
-        v.setVolume(val);
-        AppSettings::save("volume", std::to_string(std::lround(val * 100.0f)));
-    });
-
-    // ── Position callback from decode thread ─────────────────────────────────
-    video->setOnPositionChanged([sl = seek_slider.get(),
-                                  tc = time_cur_w.get()](double pos, double dur) {
-        if (dur > 0.001) sl->setValue(static_cast<float>(pos / dur));
-        tc->setText(fmtTime(pos));
-    });
-
-    video->setOnEndOfStream([lbl = play_label.get()]() {
-        lbl->setText("▶");
-        idleRelease(); // playback ended — the screen may go dark again
-    });
-
-    video->setOnOpened([td = time_dur_w.get(), title = title_w.get(),
-                         sl = seek_slider.get()](double dur) {
-        td->setText(fmtTime(dur));
-        sl->setValue(0.0f);
-    });
-
-    // ── Open ──────────────────────────────────────────────────────────────────
-    // The app is sandboxed: past start-up it can't open a path. The user picks
-    // in the shell's file picker and it receives that one file.
-    auto show_opened = [&v = *video, lbl = play_label, title = title_w](bool ok, const std::string& path) {
-        const auto sep = path.rfind('/');
-        const std::string name = sep != std::string::npos ? path.substr(sep + 1) : path;
-        if (ok) {
-            v.play();
-            lbl->setText("⏸");
-            idleHold(); // keep the screen on while video plays
-            title->setText(name);
-        } else {
-            title->setText("Can't play " + name);
-        }
-    };
-    auto pick_file = [&v = *video, show_opened, title = title_w](const std::string& dir) {
-        auto* bus = XApplication::getBus();
-        if (!bus) return;
-        XFileDialog::pickToOpen(*bus, "Open Video", dir, [&v, show_opened, title](XFileDialog::Picked p) {
-            if (p.cancelled) return;
-            if (!p.fd) { title->setText("Couldn't open that file: " + p.error); return; }
-            show_opened(v.open(p.fd.get(), p.path), p.path);
-        });
-    };
-    auto open_btn = std::make_shared<ButtonWidget>("Open…", [pick_file]() { pick_file(""); });
-
-    // ── Controls bar ─────────────────────────────────────────────────────────
-    auto controls_row = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{
-        open_btn,
-        std::make_shared<Spacer>(8, 0),
-        play_btn,
-        std::make_shared<Spacer>(8, 0),
-        stop_btn,
-        std::make_shared<Spacer>(12, 0),
-        time_cur_w,
-        std::make_shared<Spacer>(6, 0),
-        seek_slider,
-        std::make_shared<Spacer>(6, 0),
-        time_dur_w,
-        std::make_shared<Spacer>(12, 0),
-        vol_icon,
-        std::make_shared<Spacer>(4, 0),
-        vol_slider,
-    });
-    controls_row->setCrossAxisAlignment(CrossAxisAlignment::Center);
-    controls_row->setGap(0.0f);
-    controls_row->setPadding(12.0f);
-    controls_row->setFixedSize(0.0f, kCtrlH);   // full window width (0 = auto), fixed height
-    controls_row->setBackgroundColor(Color{0.12f, 0.12f, 0.14f, 1.0f});
-
-    // ── Root layout ───────────────────────────────────────────────────────────
-    // Title bar, the video filling the space between, the controls along the
-    // bottom — all window-wide (it was a fixed 960x540 video and a 960 px
-    // control bar floating in the 1200x820 window).
-    auto title_bar = std::make_shared<FlexColumn>(std::vector<std::shared_ptr<Widget>>{title_w});
-    title_bar->setPadding(8.0f);
-    title_bar->setBackgroundColor(Color{0.08f, 0.08f, 0.10f, 1.0f});
-    // The surface has its own fixed size; centre it in a black area that takes
-    // the window's remaining height (letterboxed), so the controls sit at the bottom.
-    auto video_area = std::make_shared<FlexColumn>(std::vector<std::shared_ptr<Widget>>{video});
-    video_area->setFlexGrow(1.0f);
-    video_area->setMainAxisAlignment(MainAxisAlignment::Center);
-    video_area->setCrossAxisAlignment(CrossAxisAlignment::Center);
-    video_area->setBackgroundColor(Color{0.0f, 0.0f, 0.0f, 1.0f});
-    video_area->setKeepColors(true);   // the letterbox stays black in the light theme
-    auto root = std::make_shared<FlexColumn>(std::vector<std::shared_ptr<Widget>>{
-        title_bar,
-        video_area,
-        controls_row,
-    });
-    root->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
-    root->setGap(0.0f);
-    root->setBackgroundColor(Color{0.0f, 0.0f, 0.0f, 1.0f});
-
-    // ── Pre-load from command line ────────────────────────────────────────────
-    std::string preload_path;
+    video::prepareEncodings();
+    std::string first;
     // xshell opens files with "--open <path>"; a bare path works too.
     for (int i = 1; i < argc; ++i) {
-        std::string a = argv[i];
-        if (a == "--open") { if (i + 1 < argc) preload_path = argv[i + 1]; break; }
-        if (!a.empty() && a[0] != '-') { preload_path = a; break; }
+        const std::string a = argv[i];
+        if (a == "--open") { if (i + 1 < argc) first = argv[i + 1]; break; }
+        if (!a.empty() && a[0] != '-') { first = a; break; }
     }
-
-    return XApplication::Run(root, "/tmp/freebsdx.sock", /*sandboxed=*/false,
-                              /*is_shell=*/false,
-        [show_opened, pick_file, preload_path, video, vol_slider](XBusClient& xbus) {
-            g_xbus = &xbus; // enable idleHold/idleRelease calls
-            video->setBus(&xbus);   // its sound goes through the audio service
-            AppSettings::load("volume", [video, vol_slider](const std::string& kept) {
-                const float v = static_cast<float>(std::clamp(std::atoi(kept.c_str()), 0, 100)) / 100.0f;
-                vol_slider->setValue(v);
-                video->setVolume(v);
-            });
-
-            // Register as default MIME handler for video/*
-            {
-                MimeSetDefaultRequest req{};
-                std::strncpy(req.mime_type_, "video/*", sizeof(req.mime_type_) - 1);
-                std::strncpy(req.app_id_, "com.freebsdx.videoplayer",
-                             sizeof(req.app_id_) - 1);
-                xbus.Call("com.freebsdx.MIME",
-                          static_cast<uint32_t>(MimeOpcode::SetDefaultHandler),
-                          {reinterpret_cast<const uint8_t*>(&req), sizeof(req)},
-                          nullptr);
-            }
-
-            // A file dragged out of Files comes open. From elsewhere it's a path this
-            // sandbox can't open: ask through the picker, starting in its folder.
-            XApplication::setOnDrop("text/uri-list",
-                [&v = *video, show_opened, pick_file](float, float, const std::string& data) {
-                    std::string path = uriToPath(data);
-                    if (path.empty() || !isVideoExtension(path)) return;
-                    if (const auto fd = XApplication::takeDroppedFile()) {
-                        show_opened(v.open(fd.get(), path), path);
-                        return;
-                    }
-                    const auto sep = path.rfind('/');
-                    pick_file(sep != std::string::npos ? path.substr(0, sep) : "");
-                });
-
-            XApplication::setTitle("Video Player");
-
-            // Load pre-specified file
-            // (this runs before the sandbox starts, so a path still opens)
-            if (!preload_path.empty()) show_opened(video->open(preload_path), preload_path);
-        });
+    static App app;   // (its threads may outlast main's end)
+    auto root = app.build();
+    return XApplication::Run(root, "/tmp/freebsdx.sock", /*sandboxed=*/false, /*is_shell=*/false,
+                             [first](XBusClient& bus) { app.start(bus, first); });
 }
