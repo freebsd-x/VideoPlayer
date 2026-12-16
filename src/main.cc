@@ -254,12 +254,16 @@ int main(int argc, char** argv) {
                           nullptr);
             }
 
-            // A file dropped here arrives as a path this sandbox can't open, so
-            // ask for it through the picker, starting in its folder.
+            // A file dragged out of Files comes open. From elsewhere it's a path this
+            // sandbox can't open: ask through the picker, starting in its folder.
             XApplication::setOnDrop("text/uri-list",
-                [pick_file](float, float, const std::string& data) {
+                [&v = *video, show_opened, pick_file](float, float, const std::string& data) {
                     std::string path = uriToPath(data);
                     if (path.empty() || !isVideoExtension(path)) return;
+                    if (const auto fd = XApplication::takeDroppedFile()) {
+                        show_opened(v.open(fd.get(), path), path);
+                        return;
+                    }
                     const auto sep = path.rfind('/');
                     pick_file(sep != std::string::npos ? path.substr(0, sep) : "");
                 });
