@@ -790,10 +790,6 @@ void App::start(XBusClient& bus, const std::string& first) {
         for (size_t at = 0; at < v.size(); at += 9) keys.push_back("at." + v.substr(at, 8));
         for (auto& k : keys) if (k.size() == 11 && std::find(recent_.begin(), recent_.end(), k) == recent_.end()) recent_.push_back(k);
     });
-    MimeSetDefaultRequest req{};
-    std::strncpy(req.mime_type_, "video/*", sizeof(req.mime_type_) - 1);
-    std::strncpy(req.app_id_, "com.freebsdx.videoplayer", sizeof(req.app_id_) - 1);
-    bus.Call("com.freebsdx.MIME", static_cast<uint32_t>(MimeOpcode::SetDefaultHandler), {reinterpret_cast<const uint8_t*>(&req), sizeof(req)}, nullptr);
 
     bus.OnBroadcast([this](const XBusMessage& m) {
         if (MediaFolder::isRevoked(m)) {
