@@ -7,6 +7,7 @@
 
 #include "subtitles.h"
 #include "video_view.h"
+#include "shared/icons.h"
 
 #include "shared/protocol.h"
 #include "xkit/app_settings.h"
@@ -254,7 +255,7 @@ void App::openSound() {
 void App::setPlaying(bool on) {
     if (!decoder_) return;
     if (on) decoder_->play(); else decoder_->pause();
-    play_label_->setText(on ? "⏸" : "▶");
+    play_label_->setText(on ? ICON_PAUSE : ICON_PLAY);
     if (on != holding_ && bus_) {   // (the screen stays on while it plays)
         holding_ = on;
         bus_->Call("com.freebsdx.Idle", static_cast<uint32_t>(on ? IdleOpcode::Hold : IdleOpcode::Release), {}, nullptr);
@@ -292,7 +293,7 @@ void App::seekTo(double s, bool say) {
 void App::setVolume(float v) {
     volume_ = std::clamp(v, 0.0f, 1.0f);
     muted_ = false;
-    vol_icon_->setText(volume_ > 0 ? "🔊" : "🔇");
+    vol_icon_->setText(volume_ > 0 ? ICON_VOLUME : ICON_MUTE);
     volume_slider_->setValue(volume_);
     if (decoder_) decoder_->setVolume(volume_);
     AppSettings::save("volume", std::to_string(std::lround(volume_ * 100)));
@@ -592,7 +593,7 @@ bool App::key(const InputMessage& m) {
     case 50:                                                                                // M
         muted_ = !muted_;
         if (decoder_) decoder_->setVolume(muted_ ? 0 : volume_);
-        vol_icon_->setText(muted_ ? "🔇" : "🔊");
+        vol_icon_->setText(muted_ ? ICON_MUTE : ICON_VOLUME);
         note(muted_ ? "Sound off" : "Sound on");
         return true;
     case 49: step(1); return true;                                                          // N
@@ -700,12 +701,12 @@ std::shared_ptr<Widget> App::build() {
     line->setGap(10);
     line->setCrossAxisAlignment(CrossAxisAlignment::Center);
 
-    play_label_ = std::make_shared<TextWidget>("▶", 18.0f);
+    play_label_ = std::make_shared<TextWidget>(ICON_PLAY, 18.0f);
     auto play = std::make_shared<ButtonWidget>(play_label_, [this] { if (decoder_) setPlaying(!decoder_->playing()); else openPicked(""); });
     play->setAccessibilityLabel("Play or pause");
-    prev_ = button("|◀", "The video before this one", [this] { step(-1); });
-    next_ = button("▶|", "The next video", [this] { step(1); });
-    vol_icon_ = std::make_shared<TextWidget>("🔊", 14.0f);
+    prev_ = button(ICON_SKIP_BACK, "The video before this one", [this] { step(-1); });
+    next_ = button(ICON_SKIP_NEXT, "The next video", [this] { step(1); });
+    vol_icon_ = std::make_shared<TextWidget>(ICON_VOLUME, 14.0f);
     volume_slider_ = std::make_shared<SliderWidget>(1.0f, 0.0f, 1.0f);
     volume_slider_->setFixedSize(90, 20);
     volume_slider_->setAccessibilityLabel("Volume");
