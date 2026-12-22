@@ -12,6 +12,7 @@
 #include "shared/protocol.h"
 #include "xkit/app_settings.h"
 #include "xkit/application.h"
+#include "xkit/translator.h"
 #include "xkit/file_dialog.h"
 #include "xkit/folder_walk.h"
 #include "xkit/list_view.h"
@@ -76,7 +77,7 @@ std::string trackName(const VideoDecoder::Track& t, size_t number, const char* w
     for (const auto& [code, name] : kLanguages) if (lang == code) { lang = name; break; }
     if (!lang.empty() && !t.title.empty()) return lang + " (" + t.title + ")";
     if (!lang.empty()) return lang;
-    return t.title.empty() ? std::string(what) + " " + std::to_string(number) : t.title;
+    return t.title.empty() ? fbx::xkit::tr(what) + " " + std::to_string(number) : t.title;
 }
 
 class App {
@@ -100,7 +101,7 @@ private:
     void step(int by);
     void ended();
     void report();
-    void note(const std::string& text) { note_->setText(text); note_until_ = Clock::now() + std::chrono::seconds(3); XApplication::requestFrame(); XApplication::wakeIn(3100); }
+    void note(const std::string& text) { note_->setText(fbx::xkit::tr(text)); note_until_ = Clock::now() + std::chrono::seconds(3); XApplication::requestFrame(); XApplication::wakeIn(3100); }
     bool key(const InputMessage& m);
 
     // Where each was left
@@ -205,9 +206,9 @@ bool App::openFd(int fd, const std::string& name, const std::string& in_folder) 
     path_ = in_folder;
     ended_ = false;
     if (!d->open(fd, name_)) {
-        title_->setText("Can't play " + name_);
-        note("Can't play " + name_);
-        XApplication::setTitle("Video Player");
+        title_->setText(fbx::xkit::trf("Can't play {0}", {name_}));
+        note(fbx::xkit::trf("Can't play {0}", {name_}));
+        XApplication::setTitle(fbx::xkit::tr("Video Player"));
         name_.clear();
         length_->setText("0:00");
         showList();
@@ -353,7 +354,7 @@ void App::findPlace() {
         const int at = std::atoi(v.c_str());
         if (mine != opened_ || !decoder_ || at <= 0 || at >= decoder_->duration()) return;
         seekTo(at);
-        note("Going on from " + fmtTime(at) + ". Press 0 to start over.");
+        note(fbx::xkit::trf("Going on from {0}. Press 0 to start over.", {fmtTime(at)}));
     });
 }
 
@@ -372,13 +373,13 @@ void App::offerTracks() {
     auto d = std::make_shared<DropdownWidget>(names, at, [this](int i) {
         if (decoder_ && i >= 0 && static_cast<size_t>(i) < decoder_->audioTracks().size()) decoder_->setAudioTrack(decoder_->audioTracks()[static_cast<size_t>(i)].stream);
     });
-    d->setAccessibilityLabel("Sound track");
+    d->setAccessibilityLabel(fbx::xkit::tr("Sound track"));
     sound_box_->addChild(d);
 }
 
 void App::offerSubtitles() {
     choices_ = {{Choice::Off}};
-    std::vector<std::string> names{"No Subtitles"};
+    std::vector<std::string> names{fbx::xkit::tr("No Subtitles")};
     if (!path_.empty()) {
         std::vector<std::string> here;
         const std::string dir = folderOf(path_);
@@ -394,7 +395,7 @@ void App::offerSubtitles() {
         names.push_back(trackName(t, ++k, "Subtitles"));
     }
     choices_.push_back({Choice::Pick});
-    names.push_back("Open a File…");
+    names.push_back(fbx::xkit::tr("Open a File…"));
     chosen_ = 0;
     subs_box_->clearChildren();
     subs_ = std::make_shared<DropdownWidget>(names, 0, [this](int i) {
@@ -404,7 +405,7 @@ void App::offerSubtitles() {
             AppSettings::save("subtitles", want_subtitles_ ? "1" : "0");
         }
     });
-    subs_->setAccessibilityLabel("Subtitles");
+    subs_->setAccessibilityLabel(fbx::xkit::tr("Subtitles"));
     subs_box_->addChild(subs_);
     if (want_subtitles_ && choices_.size() > 2) chooseSubtitles(1);
 }
@@ -417,7 +418,7 @@ void App::chooseSubtitles(int which) {
         XFileDialog::pickToOpen(*bus_, "Open Subtitles", path_.empty() || folder_name_.empty() ? "" : folder_name_ + "/" + folderOf(path_),
             [this, mine = opened_](XFileDialog::Picked p) {
                 if (p.cancelled || mine != opened_) return;
-                if (!p.fd) return note("Couldn't open that file: " + p.error);
+                if (!p.fd) return note(fbx::xkit::trf("Couldn't open that file: {0}", {p.error}));
                 if (!readSubtitles(p.fd.get(), nameOf(p.path))) return;
                 decoder_->setSubtitleTrack(-1);
                 // It's one of the choices from now on.
@@ -427,7 +428,7 @@ void App::chooseSubtitles(int which) {
                 chosen_ = static_cast<int>(choices_.size()) - 2;
                 picked_ = cues_;
                 auto again = std::make_shared<DropdownWidget>(names, chosen_, subs_->onChange());
-                again->setAccessibilityLabel("Subtitles");
+                again->setAccessibilityLabel(fbx::xkit::tr("Subtitles"));
                 subs_box_->clearChildren();
                 subs_ = again;
                 subs_box_->addChild(subs_);
@@ -439,7 +440,7 @@ void App::chooseSubtitles(int which) {
     cues_.clear();
     if (c.kind == Choice::Beside) {
         const UniqueFd fd(folder_ ? ::openat(folder_.get(), c.file.c_str(), O_RDONLY | O_CLOEXEC) : -1);
-        if (!fd) { note("Couldn't open " + nameOf(c.file)); which = 0; }
+        if (!fd) { note(fbx::xkit::trf("Couldn't open {0}", {nameOf(c.file)})); which = 0; }
         else if (!readSubtitles(fd.get(), nameOf(c.file))) which = 0;
     } else if (c.kind == Choice::Picked) cues_ = picked_;
     chosen_ = which;
@@ -448,9 +449,9 @@ void App::chooseSubtitles(int which) {
 
 bool App::readSubtitles(int fd, const std::string& name) {
     std::string bytes;
-    if (!readAllFd(fd, bytes, 8u << 20)) { note("Couldn't read " + name); return false; }
+    if (!readAllFd(fd, bytes, 8u << 20)) { note(fbx::xkit::trf("Couldn't read {0}", {name})); return false; }
     auto cues = video::parseSubtitles(bytes);
-    if (cues.empty()) { note("There are no subtitles to be read in " + name); return false; }
+    if (cues.empty()) { note(fbx::xkit::trf("There are no subtitles to be read in {0}", {name})); return false; }
     cues_ = std::move(cues);
     return true;
 }
@@ -510,7 +511,7 @@ void App::haveFolder(MediaFolder::Got got, bool asked) {
 void App::scan() {
     const int fd = ::openat(folder_.get(), ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd < 0) return;
-    list_note_->setText("Looking for videos…");
+    list_note_->setText(fbx::xkit::tr("Looking for videos…"));
     std::thread([this, fd, mine = ++scans_] {
         const UniqueFd dir(fd);
         auto found = std::make_shared<std::vector<FoundFile>>(walkFolder(dir.get(), [](std::string_view n) { return video::isVideo(n) || video::isSubtitle(n); }, 20000, &stop_scan_));
@@ -540,9 +541,9 @@ void App::scan() {
 
 void App::showList() {
     const bool none = !folder_;
-    if (none && list_note_->text().empty()) list_note_->setText("Choose the folder your videos are in to see them here. This app may then read that folder, and change nothing in it.");
-    else if (!none) list_note_->setText(files_.empty() ? "No videos in " + folder_name_ : nameOf(folder_name_) + ": " + std::to_string(files_.size()) + (files_.size() == 1 ? " video" : " videos"));
-    choose_->setText(none ? "Choose Folder…" : "Change Folder…");
+    if (none && list_note_->text().empty()) list_note_->setText(fbx::xkit::tr("Choose the folder your videos are in to see them here. This app may then read that folder, and change nothing in it."));
+    else if (!none) list_note_->setText(files_.empty() ? fbx::xkit::trf("No videos in {0}", {folder_name_}) : nameOf(folder_name_) + ": " + fbx::xkit::trf(files_.size() == 1 ? "{0} video" : "{0} videos", {std::to_string(files_.size())}));
+    choose_->setText(fbx::xkit::tr(none ? "Choose Folder…" : "Change Folder…"));
     list_panel_->setVisibility(list_open_ && !XApplication::isFullscreen());
     const bool can = !path_.empty();
     prev_->setDisabled(!can);
@@ -562,9 +563,9 @@ void App::openFromFolder(const std::string& path) {
 
 void App::openPicked(const std::string& dir) {
     if (!bus_) return;
-    XFileDialog::pickToOpen(*bus_, "Open Video", dir, [this](XFileDialog::Picked p) {
+    XFileDialog::pickToOpen(*bus_, fbx::xkit::tr("Open Video"), dir, [this](XFileDialog::Picked p) {
         if (p.cancelled) return;
-        if (!p.fd) return note("Couldn't open that file: " + p.error);
+        if (!p.fd) return note(fbx::xkit::trf("Couldn't open that file: {0}", {p.error}));
         opened_path_ = p.path;
         const bool ours = folder_ && p.path.starts_with(folder_name_ + "/");
         openFd(p.fd.get(), p.path, ours ? p.path.substr(folder_name_.size() + 1) : "");
@@ -582,8 +583,8 @@ bool App::key(const InputMessage& m) {
     case 57: case 25: if (role == "Button" && m.value_a_ == 57) return false; setPlaying(decoder_ && !decoder_->playing()); return true;   // Space, P
     case 105: if (!arrows) return false; seekBy(m.modifiers_ & 1u ? -60 : -10); return true;
     case 106: if (!arrows) return false; seekBy(m.modifiers_ & 1u ? 60 : 10); return true;
-    case 103: if (!arrows) return false; setVolume(volume_ + 0.05f); note(std::format("Volume {}%", std::lround(volume_ * 100))); return true;
-    case 108: if (!arrows) return false; setVolume(volume_ - 0.05f); note(std::format("Volume {}%", std::lround(volume_ * 100))); return true;
+    case 103: if (!arrows) return false; setVolume(volume_ + 0.05f); note(fbx::xkit::trf("Volume {0}%", {std::to_string(std::lround(volume_ * 100))})); return true;
+    case 108: if (!arrows) return false; setVolume(volume_ - 0.05f); note(fbx::xkit::trf("Volume {0}%", {std::to_string(std::lround(volume_ * 100))})); return true;
     case 11: seekTo(0, true); return true;                                                  // 0
     case 33: XApplication::setFullscreen(!XApplication::isFullscreen()); return true;       // F
     case 1:                                                                                 // Esc
@@ -594,7 +595,7 @@ bool App::key(const InputMessage& m) {
         muted_ = !muted_;
         if (decoder_) decoder_->setVolume(muted_ ? 0 : volume_);
         vol_icon_->setText(muted_ ? ICON_MUTE : ICON_VOLUME);
-        note(muted_ ? "Sound off" : "Sound on");
+        note(fbx::xkit::tr(muted_ ? "Sound off" : "Sound on"));
         return true;
     case 49: step(1); return true;                                                          // N
     case 48: step(-1); return true;                                                         // B
@@ -632,7 +633,7 @@ void App::layout(int w, int h) {
     if (const bool room = width >= 900; room == volume_box_->children().empty()) {   // (the arrow keys still do it)
         if (room) volume_box_->addChild(volume_slider_); else volume_box_->clearChildren();
     }
-    full_->setText(full ? "Leave" : "Full Screen");
+    full_->setText(fbx::xkit::tr(full ? "Leave" : "Full Screen"));
 }
 
 void App::frame() {
@@ -660,14 +661,14 @@ void App::frame() {
 
 std::shared_ptr<Widget> App::build() {
     const auto text = [](const char* s, float size, Color c) {
-        auto t = std::make_shared<TextWidget>(s, size);
+        auto t = std::make_shared<TextWidget>(fbx::xkit::tr(s), size);
         t->setColor(c);
         return t;
     };
     const auto button = [](const char* label, const char* name, std::function<void()> press) {
-        auto b = std::make_shared<ButtonWidget>(label, std::move(press));
+        auto b = std::make_shared<ButtonWidget>(fbx::xkit::tr(label), std::move(press));
         b->setPadding(9);
-        if (name) b->setAccessibilityLabel(name);   // (its symbol says nothing to a screen reader)
+        if (name) b->setAccessibilityLabel(fbx::xkit::tr(name));   // (its symbol says nothing to a screen reader)
         return b;
     };
 
@@ -695,7 +696,7 @@ std::shared_ptr<Widget> App::build() {
     length_ = text("0:00", 12, kBright);
     seek_ = std::make_shared<SliderWidget>(0.0f, 0.0f, 1.0f);
     seek_->setFlexGrow(1);
-    seek_->setAccessibilityLabel("Position");
+    seek_->setAccessibilityLabel(fbx::xkit::tr("Position"));
     seek_->setOnChanged([this](float f) { if (decoder_) seekTo(f * decoder_->duration()); });
     auto line = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{now_, seek_, length_});
     line->setGap(10);
@@ -703,19 +704,19 @@ std::shared_ptr<Widget> App::build() {
 
     play_label_ = std::make_shared<TextWidget>(ICON_PLAY, 18.0f);
     auto play = std::make_shared<ButtonWidget>(play_label_, [this] { if (decoder_) setPlaying(!decoder_->playing()); else openPicked(""); });
-    play->setAccessibilityLabel("Play or pause");
+    play->setAccessibilityLabel(fbx::xkit::tr("Play or pause"));
     prev_ = button(ICON_SKIP_BACK, "The video before this one", [this] { step(-1); });
     next_ = button(ICON_SKIP_NEXT, "The next video", [this] { step(1); });
     vol_icon_ = std::make_shared<TextWidget>(ICON_VOLUME, 14.0f);
     volume_slider_ = std::make_shared<SliderWidget>(1.0f, 0.0f, 1.0f);
     volume_slider_->setFixedSize(90, 20);
-    volume_slider_->setAccessibilityLabel("Volume");
+    volume_slider_->setAccessibilityLabel(fbx::xkit::tr("Volume"));
     volume_slider_->setOnChanged([this](float v) { setVolume(v); });
     volume_box_ = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{volume_slider_});
     std::vector<std::string> speeds;
     for (const double s : kSpeeds) speeds.push_back(std::format("{:g}×", s));
     auto speed = std::make_shared<DropdownWidget>(speeds, speed_, [this](int i) { setSpeed(i); });
-    speed->setAccessibilityLabel("Speed");
+    speed->setAccessibilityLabel(fbx::xkit::tr("Speed"));
     speed_box_ = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{speed});
     subs_box_ = std::make_shared<FlexRow>();
     sound_box_ = std::make_shared<FlexRow>();
@@ -748,14 +749,14 @@ std::shared_ptr<Widget> App::build() {
 
     list_ = std::make_shared<ListViewWidget>();
     list_->setPlain(true);
-    list_->setAccessibilityLabel("Videos");
+    list_->setAccessibilityLabel(fbx::xkit::tr("Videos"));
     list_->setOnOpen([this](size_t i) { if (i < files_.size()) openFromFolder(files_[i].path); });
     list_scroll_ = std::make_shared<ScrollViewWidget>(list_);
     list_scroll_->setFlexGrow(1);
     list_note_ = text("", 12, kDim);
     choose_ = button("Choose Folder…", nullptr, [this] { if (bus_) MediaFolder::choose(*bus_, [this](MediaFolder::Got g) { haveFolder(std::move(g), true); }); });
     auto next_switch = std::make_shared<SwitchWidget>(false, [this](bool on) { play_next_ = on; AppSettings::save("next", on ? "1" : "0"); });
-    next_switch->setAccessibilityLabel("Go on to the next video by itself");
+    next_switch->setAccessibilityLabel(fbx::xkit::tr("Go on to the next video by itself"));
     next_switch_ = next_switch;
     auto next_row = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{next_switch, text("Go on to the next by itself", 12, kDim)});
     next_row->setGap(8);
@@ -781,7 +782,7 @@ std::shared_ptr<Widget> App::build() {
 
 void App::start(XBusClient& bus, const std::string& first) {
     bus_ = &bus;
-    XApplication::setTitle("Video Player");
+    XApplication::setTitle(fbx::xkit::tr("Video Player"));
     XApplication::setOnFullscreen([this](bool) { moved_ = Clock::now(); XApplication::wakeIn(3100); showList(); });
     AppSettings::load("volume", [this](const std::string& v) { setVolume(static_cast<float>(std::clamp(std::atoi(v.c_str()), 0, 100)) / 100.0f); });
     AppSettings::load("subtitles", [this](const std::string& v) { want_subtitles_ = v != "0"; if (!want_subtitles_ && decoder_) chooseSubtitles(0); });
@@ -802,7 +803,7 @@ void App::start(XBusClient& bus, const std::string& first) {
             beside_.clear();
             ++scans_;
             list_->setRows({});
-            list_note_->setText("The folder was taken back in Settings.");
+            list_note_->setText(fbx::xkit::tr("The folder was taken back in Settings."));
             list_open_ = true;
             showList();
         }
@@ -851,7 +852,7 @@ void App::start(XBusClient& bus, const std::string& first) {
         const UniqueFd fd(::open(first.c_str(), O_RDONLY | O_CLOEXEC));
         opened_path_ = first;
         if (fd) openFd(fd.get(), first, "");
-        else note("Couldn't open " + nameOf(first));
+        else note(fbx::xkit::trf("Couldn't open {0}", {nameOf(first)}));
     }
 }
 
