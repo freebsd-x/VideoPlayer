@@ -754,6 +754,7 @@ std::shared_ptr<Widget> App::build() {
     list_scroll_ = std::make_shared<ScrollViewWidget>(list_);
     list_scroll_->setFlexGrow(1);
     list_note_ = text("", 12, kDim);
+    list_note_->setWrap(true);   // (a sentence: on more lines when the list is narrow)
     choose_ = button("Choose Folder…", nullptr, [this] { if (bus_) MediaFolder::choose(*bus_, [this](MediaFolder::Got g) { haveFolder(std::move(g), true); }); });
     auto next_switch = std::make_shared<SwitchWidget>(false, [this](bool on) { play_next_ = on; AppSettings::save("next", on ? "1" : "0"); });
     next_switch->setAccessibilityLabel(fbx::xkit::tr("Go on to the next video by itself"));
