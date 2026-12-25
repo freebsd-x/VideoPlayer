@@ -46,6 +46,8 @@ namespace {
 
 constexpr float kTopH = 34, kControlsH = 96, kListW = 380;
 constexpr double kSpeeds[] = {0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0};
+// The bars and the list lie over the picture, so they stay dark in either theme (as every
+// player's do), with light words on them.
 constexpr Color kBar{0.12f, 0.12f, 0.14f, 1.0f}, kDim{0.7f, 0.7f, 0.7f, 1.0f}, kBright{0.95f, 0.95f, 0.95f, 1.0f};
 
 std::string fmtTime(double secs) {
@@ -668,6 +670,7 @@ std::shared_ptr<Widget> App::build() {
     const auto button = [](const char* label, const char* name, std::function<void()> press) {
         auto b = std::make_shared<ButtonWidget>(fbx::xkit::tr(label), std::move(press));
         b->setPadding(9);
+        b->setBorderRadius(radius::control);
         if (name) b->setAccessibilityLabel(fbx::xkit::tr(name));   // (its symbol says nothing to a screen reader)
         return b;
     };
@@ -683,7 +686,7 @@ std::shared_ptr<Widget> App::build() {
         if (twice) XApplication::setFullscreen(!XApplication::isFullscreen());
     });
 
-    title_ = text("No video open", 13, kDim);
+    title_ = text("No video open", textSize(TextRole::Body), kDim);
     auto videos = button("Videos", "Show or hide the list of videos", [this] { list_open_ = !list_open_; showList(); });
     videos->setPadding(6);
     top_bar_ = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{videos, title_});
@@ -692,8 +695,8 @@ std::shared_ptr<Widget> App::build() {
     top_bar_->setCrossAxisAlignment(CrossAxisAlignment::Center);
     top_bar_->setBackgroundColor(Color{0.08f, 0.08f, 0.10f, 1.0f});
 
-    now_ = text("0:00", 12, kBright);
-    length_ = text("0:00", 12, kBright);
+    now_ = text("0:00", textSize(TextRole::Body), kBright);
+    length_ = text("0:00", textSize(TextRole::Body), kBright);
     seek_ = std::make_shared<SliderWidget>(0.0f, 0.0f, 1.0f);
     seek_->setFlexGrow(1);
     seek_->setAccessibilityLabel(fbx::xkit::tr("Position"));
@@ -702,12 +705,12 @@ std::shared_ptr<Widget> App::build() {
     line->setGap(10);
     line->setCrossAxisAlignment(CrossAxisAlignment::Center);
 
-    play_label_ = std::make_shared<TextWidget>(ICON_PLAY, 18.0f);
+    play_label_ = std::make_shared<TextWidget>(ICON_PLAY, textSize(TextRole::Title));
     auto play = std::make_shared<ButtonWidget>(play_label_, [this] { if (decoder_) setPlaying(!decoder_->playing()); else openPicked(""); });
     play->setAccessibilityLabel(fbx::xkit::tr("Play or pause"));
     prev_ = button(ICON_SKIP_BACK, "The video before this one", [this] { step(-1); });
     next_ = button(ICON_SKIP_NEXT, "The next video", [this] { step(1); });
-    vol_icon_ = std::make_shared<TextWidget>(ICON_VOLUME, 14.0f);
+    vol_icon_ = std::make_shared<TextWidget>(ICON_VOLUME, textSize(TextRole::Subtitle));
     volume_slider_ = std::make_shared<SliderWidget>(1.0f, 0.0f, 1.0f);
     volume_slider_->setFixedSize(90, 20);
     volume_slider_->setAccessibilityLabel(fbx::xkit::tr("Volume"));
@@ -739,10 +742,10 @@ std::shared_ptr<Widget> App::build() {
     subtitle_->setGap(1);
     subtitle_->setStackAnchor(StackAnchor::BottomLeft);
 
-    note_ = text("", 15, Color{1, 1, 1, 1});
+    note_ = text("", textSize(TextRole::Subtitle), kBright);
     note_box_ = std::make_shared<ContainerWidget>(note_);
     note_box_->setPadding(10);
-    note_box_->setBorderRadius(8);
+    note_box_->setBorderRadius(radius::control);
     note_box_->setBackgroundColor(Color{0, 0, 0, 0.72f});
     note_box_->setKeepColors(true);
     note_box_->setVisibility(false);
@@ -753,13 +756,13 @@ std::shared_ptr<Widget> App::build() {
     list_->setOnOpen([this](size_t i) { if (i < files_.size()) openFromFolder(files_[i].path); });
     list_scroll_ = std::make_shared<ScrollViewWidget>(list_);
     list_scroll_->setFlexGrow(1);
-    list_note_ = text("", 12, kDim);
+    list_note_ = text("", textSize(TextRole::Body), kDim);
     list_note_->setWrap(true);   // (a sentence: on more lines when the list is narrow)
     choose_ = button("Choose Folder…", nullptr, [this] { if (bus_) MediaFolder::choose(*bus_, [this](MediaFolder::Got g) { haveFolder(std::move(g), true); }); });
     auto next_switch = std::make_shared<SwitchWidget>(false, [this](bool on) { play_next_ = on; AppSettings::save("next", on ? "1" : "0"); });
     next_switch->setAccessibilityLabel(fbx::xkit::tr("Go on to the next video by itself"));
     next_switch_ = next_switch;
-    auto next_row = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{next_switch, text("Go on to the next by itself", 12, kDim)});
+    auto next_row = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{next_switch, text("Go on to the next by itself", textSize(TextRole::Body), kDim)});
     next_row->setGap(8);
     next_row->setCrossAxisAlignment(CrossAxisAlignment::Center);
     list_panel_ = std::make_shared<FlexColumn>(std::vector<std::shared_ptr<Widget>>{choose_, list_note_, list_scroll_, next_row});
