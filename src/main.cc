@@ -5,6 +5,7 @@
 // inside the video or a file beside it, its sound tracks, other speeds (the sound at its
 // own pitch), full screen, and each video carried on with where it was left.
 
+#include "shared/aside.h"
 #include "subtitles.h"
 #include "video_view.h"
 #include "shared/icons.h"
@@ -514,7 +515,7 @@ void App::scan() {
     const int fd = ::openat(folder_.get(), ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd < 0) return;
     list_note_->setText(fbx::xkit::tr("Looking for videos…"));
-    std::thread([this, fd, mine = ++scans_] {
+    fbx::aside([this, fd, mine = ++scans_] {
         const UniqueFd dir(fd);
         auto found = std::make_shared<std::vector<FoundFile>>(walkFolder(dir.get(), [](std::string_view n) { return video::isVideo(n) || video::isSubtitle(n); }, 20000, &stop_scan_));
         XApplication::post([this, found, mine] {
@@ -538,7 +539,7 @@ void App::scan() {
             list_->setRows(std::move(rows));
             showList();
         });
-    }).detach();
+    });
 }
 
 void App::showList() {
