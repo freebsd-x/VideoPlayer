@@ -48,7 +48,7 @@ constexpr float kTopH = 34, kControlsH = 96, kListW = 380;
 constexpr double kSpeeds[] = {0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0};
 // The bars and the list lie over the picture, so they stay dark in either theme (as every
 // player's do), with light words on them.
-constexpr Color kBar{0.12f, 0.12f, 0.14f, 1.0f}, kDim{0.7f, 0.7f, 0.7f, 1.0f}, kBright{0.95f, 0.95f, 0.95f, 1.0f};
+constexpr Color kBar = fbx::xkit::media::bar, kDim = fbx::xkit::media::onMediaDim, kBright = fbx::xkit::media::onMedia;
 
 std::string fmtTime(double secs) {
     const int s = static_cast<int>(std::max(0.0, secs)), h = s / 3600, m = s / 60 % 60;
@@ -469,9 +469,9 @@ void App::showSubtitle(const std::string& text) {
     const float size = std::clamp(static_cast<float>(h) / 24.0f, 16.0f, 48.0f), room = static_cast<float>(w) * 0.86f;
     auto line = [&](const std::string& s) {
         auto t = std::make_shared<TextWidget>(s, size);
-        t->setColor(Color{1, 1, 1, 1});
+        t->setColor(fbx::xkit::media::onMedia);
         t->setPadding(4);
-        t->setBackgroundColor(Color{0, 0, 0, 0.62f});
+        t->setBackgroundColor(fbx::xkit::media::scrim);
         t->setKeepColors(true);
         subtitle_->addChild(t);
     };
@@ -693,7 +693,7 @@ std::shared_ptr<Widget> App::build() {
     top_bar_->setGap(12);
     top_bar_->setPadding(4);
     top_bar_->setCrossAxisAlignment(CrossAxisAlignment::Center);
-    top_bar_->setBackgroundColor(Color{0.08f, 0.08f, 0.10f, 1.0f});
+    top_bar_->setBackgroundColor(fbx::xkit::media::stage);
 
     now_ = text("0:00", textSize(TextRole::Body), kBright);
     length_ = text("0:00", textSize(TextRole::Body), kBright);
@@ -746,7 +746,7 @@ std::shared_ptr<Widget> App::build() {
     note_box_ = std::make_shared<ContainerWidget>(note_);
     note_box_->setPadding(10);
     note_box_->setBorderRadius(radius::control);
-    note_box_->setBackgroundColor(Color{0, 0, 0, 0.72f});
+    note_box_->setBackgroundColor(fbx::xkit::media::scrim);
     note_box_->setKeepColors(true);
     note_box_->setVisibility(false);
 
@@ -769,7 +769,7 @@ std::shared_ptr<Widget> App::build() {
     list_panel_->setGap(8);
     list_panel_->setPadding(10);
     list_panel_->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
-    list_panel_->setBackgroundColor(Color{0.10f, 0.10f, 0.12f, 0.97f});
+    list_panel_->setBackgroundColor(fbx::xkit::withAlpha(fbx::xkit::media::bar, 0.97f));
 
     auto root = std::make_shared<StackWidget>(std::vector<std::shared_ptr<Widget>>{tap, subtitle_, list_panel_, note_box_, controls_, top_bar_});
     prev_->setDisabled(true);
