@@ -581,6 +581,17 @@ bool App::key(const InputMessage& m) {
     if (m.type_ != InputEventType::KeyPress || m.value_b_ == 0 || (m.modifiers_ & (2u | 4u | 8u)) || !OverlayManager::instance().empty()) return false;
     std::string role;
     if (const auto f = XApplication::getFocusedElement()) role = f->getSemanticTree().role;
+    // In full screen Tab brings the controls, and goes on in them. (While they're away none is used.)
+    if (XApplication::isFullscreen()) {
+        if (!controls_shown_) role.clear();
+        if (m.value_a_ == 15 || !role.empty()) { moved_ = Clock::now(); XApplication::wakeIn(3100); }
+        if (m.value_a_ == 15 && !controls_shown_) {
+            // (Once they're there: what's posted runs before a frame, and posted again after it.)
+            XApplication::post([this, on = (m.modifiers_ & 1u) == 0] { XApplication::post([this, on] { (void)XApplication::moveFocusWithin(controls_, on); }); });
+            XApplication::requestFrame();
+            return true;
+        }
+    }
     const bool arrows = role != "Slider" && !(list_panel_->isVisible() && !decoder_);
     switch (m.value_a_) {
     case 57: case 25: if (role == "Button" && m.value_a_ == 57) return false; setPlaying(decoder_ && !decoder_->playing()); return true;   // Space, P
