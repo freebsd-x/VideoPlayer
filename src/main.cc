@@ -706,6 +706,7 @@ std::shared_ptr<Widget> App::build() {
     top_bar_->setPadding(4);
     top_bar_->setCrossAxisAlignment(CrossAxisAlignment::Center);
     top_bar_->setBackgroundColor(fbx::xkit::media::stage);
+    XApplication::setTabFirst(top_bar_);
 
     now_ = text("0:00", textSize(TextRole::Body), kBright);
     length_ = text("0:00", textSize(TextRole::Body), kBright);
