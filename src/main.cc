@@ -559,7 +559,7 @@ void App::showList() {
 
 void App::openFromFolder(const std::string& path) {
     const UniqueFd fd(folder_ ? ::openat(folder_.get(), path.c_str(), O_RDONLY | O_CLOEXEC) : -1);
-    if (!fd) { note("Couldn't open " + nameOf(path)); return; }
+    if (!fd) { note(fbx::xkit::trf("Couldn't open {0}", {nameOf(path)})); return; }
     opened_path_ = folder_name_ + "/" + path;
     openFd(fd.get(), path, path);
 }
