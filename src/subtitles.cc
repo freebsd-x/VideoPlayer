@@ -1,5 +1,6 @@
 #include "subtitles.h"
 
+#include "shared/hangul_names.h"
 #include "xkit/natural_order.h"
 
 #include <algorithm>
@@ -285,11 +286,13 @@ bool isVideo(std::string_view n) noexcept {
 }
 
 std::vector<std::string> subtitlesFor(const std::string& video, const std::vector<std::string>& names) {
-    const std::string base = lower(video.substr(0, video.rfind('.')));
+    // (Either may have come from a Mac, which writes Korean names letter by letter.)
+    const auto same = [](std::string_view s) { return lower(fbx::shared::wholeSyllables(s)); };
+    const std::string base = same(std::string_view(video).substr(0, video.rfind('.')));
     std::vector<std::string> out;
     for (const auto& n : names) {
         if (!isSubtitle(n)) continue;
-        const std::string its = lower(std::string_view(n).substr(0, n.rfind('.')));
+        const std::string its = same(std::string_view(n).substr(0, n.rfind('.')));
         if (its == base || (its.starts_with(base + ".") && its.size() - base.size() <= 12)) out.push_back(n);
     }
     std::sort(out.begin(), out.end(), [](const std::string& a, const std::string& b) {

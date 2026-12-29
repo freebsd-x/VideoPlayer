@@ -90,6 +90,30 @@ TEST_F(Subtitles, TheOnesForAVideo) {
     EXPECT_FALSE(isVideo("mkv"));
 }
 
+// "영화 1" as a Mac writes it, letter by letter, and as it's typed here.
+constexpr const char* kMac = "\xE1\x84\x8B\xE1\x85\xA7\xE1\x86\xBC\xE1\x84\x92\xE1\x85\xAA 1";
+constexpr const char* kTyped = "영화 1";
+
+TEST_F(Subtitles, NamesFromAMacAreTheSameNames) {
+    const std::string mac = kMac, typed = kTyped;
+    EXPECT_EQ((std::vector<std::string>{typed + ".smi"}), subtitlesFor(mac + ".mkv", {typed + ".smi", "다른 영화.smi"}));
+    EXPECT_EQ((std::vector<std::string>{mac + ".ko.srt"}), subtitlesFor(typed + ".mkv", {mac + ".ko.srt"}));
+}
+
+TEST_F(Subtitles, NamesFromAMacAreInTheirPlace) {
+    using fbx::xkit::compareNames;
+    const std::string mac = kMac;
+    std::vector<std::string> names{"하늘", mac + "0", "영화 2", "가족", "Zoo", "영화 1"};
+    std::sort(names.begin(), names.end(), fbx::xkit::nameBefore);
+    EXPECT_EQ((std::vector<std::string>{"Zoo", "가족", "영화 1", "영화 2", mac + "0", "하늘"}), names);
+    // The same to look at, and still two names: one order, whichever is asked first.
+    EXPECT_NE(0, compareNames(mac, kTyped));
+    EXPECT_EQ(compareNames(mac, kTyped) < 0, compareNames(kTyped, mac) > 0);
+    EXPECT_EQ(0, compareNames(mac, mac));
+    // A letter on its own is no syllable, and no reason to go on for ever.
+    EXPECT_LT(compareNames("\xE1\x84\x8B", "\xE1\x84\x8B" "a"), 0);
+}
+
 TEST(NaturalOrder, NumbersCount) {
     std::vector<std::string> v{"Episode 10", "episode 2", "Episode 1", "Episode 02", "Film", "Episode"};
     std::sort(v.begin(), v.end(), fbx::xkit::nameBefore);
