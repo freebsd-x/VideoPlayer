@@ -22,15 +22,47 @@ std::string lower(std::string_view s) {
     return out;
 }
 
-bool validUtf8(std::string_view s) noexcept {
+// The bytes of the character at `i`; 0: that's none in UTF-8.
+size_t characterAt(std::string_view s, size_t i) noexcept {
+    const auto c = static_cast<unsigned char>(s[i]);
+    const size_t n = c < 0x80 ? 1 : c >= 0xC2 && c < 0xE0 ? 2 : c >= 0xE0 && c < 0xF0 ? 3 : c >= 0xF0 && c < 0xF5 ? 4 : 0;
+    if (!n || i + n > s.size()) return 0;
+    for (size_t k = 1; k < n; ++k) if ((static_cast<unsigned char>(s[i + k]) & 0xC0) != 0x80) return 0;
+    return n;
+}
+
+// UTF-8 with a slip or two is still UTF-8: a file cut short, a byte lost. In the older
+// Korean encoding hardly a letter is a character here.
+bool isUtf8(std::string_view s) noexcept {
+    size_t good = 0, bad = 0;
+    bool slipped = false;                       // (the bytes left of one character: one slip)
     for (size_t i = 0; i < s.size();) {
-        const auto c = static_cast<unsigned char>(s[i]);
-        const size_t n = c < 0x80 ? 1 : c >= 0xC2 && c < 0xE0 ? 2 : c >= 0xE0 && c < 0xF0 ? 3 : c >= 0xF0 && c < 0xF5 ? 4 : 0;
-        if (!n || i + n > s.size()) return false;
-        for (size_t k = 1; k < n; ++k) if ((static_cast<unsigned char>(s[i + k]) & 0xC0) != 0x80) return false;
-        i += n;
+        const size_t n = characterAt(s, i);
+        good += n > 1;
+        bad += n == 0 && !slipped;
+        slipped = n == 0;
+        i += std::max<size_t>(n, 1);
     }
-    return true;
+    return bad * 20 <= good;
+}
+std::string withoutSlips(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size();) {
+        const size_t n = characterAt(s, i);
+        if (n) out += s.substr(i, n);
+        else if (!out.ends_with("\xEF\xBF\xBD")) out += "\xEF\xBF\xBD";
+        i += std::max<size_t>(n, 1);
+    }
+    return out;
+}
+void addCharacter(std::string& out, unsigned long c) {
+    if (c < 0x20 || c > 0x10FFFF || (c >= 0xD800 && c < 0xE000)) { out += ' '; return; }
+    if (c < 0x80) { out += static_cast<char>(c); return; }
+    if (c >= 0x10000) { out += static_cast<char>(0xF0 | c >> 18); out += static_cast<char>(0x80 | (c >> 12 & 0x3F)); out += static_cast<char>(0x80 | (c >> 6 & 0x3F)); }
+    else if (c >= 0x800) { out += static_cast<char>(0xE0 | c >> 12); out += static_cast<char>(0x80 | (c >> 6 & 0x3F)); }
+    else out += static_cast<char>(0xC0 | c >> 6);
+    out += static_cast<char>(0x80 | (c & 0x3F));
 }
 
 std::string convert(iconv_t cd, std::string_view s) {
@@ -138,6 +170,7 @@ std::vector<Cue> parseAss(std::string_view s) {
 std::vector<Cue> parseSami(std::string_view s) {
     const std::string low = lower(s);
     std::map<std::string, std::vector<Cue>> by_class;
+    std::string cls;
     const auto attribute = [](std::string_view tag, std::string_view name) -> std::string_view {
         const size_t at = tag.find(name);
         if (at == std::string_view::npos) return {};
@@ -153,15 +186,19 @@ std::vector<Cue> parseSami(std::string_view s) {
         if (close == std::string::npos) break;
         const double from = std::atof(std::string(attribute(std::string_view(low).substr(at, close - at), "start")).c_str()) / 1000.0;
         const size_t end = std::min({next, low.find("</body", close), low.size()});
-        for (size_t p = close + 1; p < end;) {
+        const auto paragraph = [&](size_t p) {
             size_t tag = low.find("<p", p);
-            while (tag != std::string::npos && tag < end && low[tag + 2] != ' ' && low[tag + 2] != '>') tag = low.find("<p", tag + 2);
-            if (tag == std::string::npos || tag >= end) break;
-            const size_t tag_end = low.find('>', tag);
+            while (tag < end && low[tag + 2] != '>' && !std::isspace(static_cast<unsigned char>(low[tag + 2]))) tag = low.find("<p", tag + 2);
+            return std::min(tag, end);
+        };
+        for (size_t p = close + 1; p < end;) {
+            const size_t tag = paragraph(p);
+            // (Some leave the <P> out: then it's all of it, in the language before.)
+            if (tag == end && (p != close + 1 || low.find("<p", p) < end)) break;
+            const size_t tag_end = tag == end ? close : low.find('>', tag);
             if (tag_end == std::string::npos || tag_end >= end) break;
-            const std::string cls(attribute(std::string_view(low).substr(tag, tag_end - tag), "class"));
-            size_t stop = low.find("<p ", tag_end);
-            if (stop == std::string::npos || stop > end) stop = end;
+            if (tag != end) cls = attribute(std::string_view(low).substr(tag, tag_end - tag), "class");
+            const size_t stop = tag == end ? end : paragraph(tag_end);
             auto& cues = by_class[cls];
             // (The time one ends is the time the next begins, whatever that says.)
             if (!cues.empty() && cues.back().to < 0) cues.back().to = from;
@@ -194,10 +231,10 @@ void prepareEncodings() noexcept {
 }
 
 std::string toUtf8(std::string_view s) {
-    if (s.starts_with("\xEF\xBB\xBF")) return std::string(s.substr(3));
+    if (s.starts_with("\xEF\xBB\xBF")) return withoutSlips(s.substr(3));
     if (s.starts_with("\xFF\xFE")) return convert(g_utf16le, s.substr(2));
     if (s.starts_with("\xFE\xFF")) return convert(g_utf16be, s.substr(2));
-    return validUtf8(s) ? std::string(s) : convert(g_korean, s);
+    return isUtf8(s) ? withoutSlips(s) : convert(g_korean, s);
 }
 
 std::string plainText(std::string_view s) {
@@ -228,6 +265,18 @@ std::string plainText(std::string_view s) {
                 return s.size() - i >= n.first.size() && lower(s.substr(i, n.first.size())) == n.first;
             });
             if (it != std::end(kNamed)) { out += it->second; i += it->first.size() - 1; continue; }
+            if (i + 2 < s.size() && s[i + 1] == '#') {      // &#8217; &#x2019;
+                const bool hex = (s[i + 2] | 32) == 'x';
+                const size_t from = i + (hex ? 3 : 2), end = s.find(';', from);
+                if (end != std::string_view::npos && end > from && end - from <= 7) {
+                    const std::string number(s.substr(from, end - from));
+                    if (number.find_first_not_of(hex ? "0123456789abcdefABCDEF" : "0123456789") == std::string::npos) {
+                        addCharacter(out, std::strtoul(number.c_str(), nullptr, hex ? 16 : 10));
+                        i = end;
+                        continue;
+                    }
+                }
+            }
         }
         out += c;
     }

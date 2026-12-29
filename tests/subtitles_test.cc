@@ -35,6 +35,38 @@ TEST_F(Subtitles, Smi) {
     EXPECT_EQ(want, parseSubtitles(file));
 }
 
+TEST_F(Subtitles, SmiWithoutParagraphs) {
+    EXPECT_EQ((Cues{{1, 2, "안녕"}, {3, 8, "잘 가"}}),
+              parseSubtitles("<SAMI><BODY>\n<SYNC Start=1000>안녕\n<SYNC Start=2000>&nbsp;\n<SYNC Start=3000><font color=red>잘 가</font>\n</BODY></SAMI>"));
+    // Only where it's cleared: that ends the text before.
+    EXPECT_EQ((Cues{{1, 2, "안녕"}, {3, 8, "잘 가"}}),
+              parseSubtitles("<SAMI><BODY><SYNC Start=1000><P Class=KRCC>안녕<SYNC Start=2000>&nbsp;<SYNC Start=3000><P Class=KRCC>잘 가</BODY></SAMI>"));
+    // Two without a class, or with the class on the next line.
+    EXPECT_EQ((Cues{{1, 6, "안녕"}}), parseSubtitles("<SAMI><BODY><SYNC Start=1000><P\nClass=ENCC>Hello<P\nClass=KRCC>안녕</BODY></SAMI>"));
+}
+
+TEST_F(Subtitles, ASlipInUtf8IsOnlyThat) {
+    std::string many;
+    for (int i = 0; i < 30; ++i) many += "가";
+    const auto file = [](const std::string& text) { return "1\n00:00:01,000 --> 00:00:02,000\n" + text + "\n"; };
+    EXPECT_EQ((Cues{{1, 2, many + "\xEF\xBF\xBD나"}}), parseSubtitles(file(many + "\xEA\xB0나")));   // (a byte lost)
+    EXPECT_EQ((Cues{{1, 2, many + "\xEF\xBF\xBD"}}), parseSubtitles(file(many) .substr(0, file(many).size() - 1) + "\xEB\x82"));   // (cut short)
+    EXPECT_EQ((Cues{{1, 2, "\xEF\xBF\xBD나"}}), parseSubtitles("\xEF\xBB\xBF" + file("\xEA\xB0나")));
+    // A long one in the older encoding is still that.
+    std::string old;
+    for (int i = 0; i < 200; ++i) old += "\xBE\xC8\xB3\xE7 ";
+    const auto c = parseSubtitles(file(old));
+    ASSERT_EQ(1u, c.size());
+    EXPECT_TRUE(c[0].text.starts_with("안녕 안녕 "));
+}
+
+TEST_F(Subtitles, CharactersByNumber) {
+    EXPECT_EQ("It’s … 가 😀", plainText("It&#8217;s &#x2026; &#44032; &#128512;"));
+    EXPECT_EQ("&#; &#x; &#12a; R&#38", plainText("&#; &#x; &#12a; R&#38"));
+    EXPECT_EQ("a b", plainText("a&#0;b"));
+    EXPECT_EQ("a b", plainText("a&#xD800;b"));
+}
+
 TEST_F(Subtitles, TheOldKoreanEncoding) {
     // "안녕" in CP949, and 뷁, which EUC-KR lacks.
     const auto c = parseSubtitles("<SAMI><BODY><SYNC Start=0><P Class=KRCC>\xBE\xC8\xB3\xE7 \x94\xEE<SYNC Start=1000><P Class=KRCC>&nbsp;</BODY>");
