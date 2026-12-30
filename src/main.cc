@@ -113,10 +113,11 @@ private:
     void findPlace();
 
     // Subtitles
-    struct Choice { enum Kind { Off, Inside, Beside, Picked, Pick } kind; int stream = -1; std::string file; };
+    struct Choice { enum Kind { Off, Inside, Beside, Picked, Pick } kind; int stream = -1; std::string file; std::vector<video::Cue> cues; };
     void offerSubtitles();
     void chooseSubtitles(int which);
     bool readSubtitles(int fd, const std::string& name);
+    void subtitlesFrom(int fd, const std::string& name);
     void showSubtitle(const std::string& text);
 
     // The folder
@@ -141,7 +142,7 @@ private:
     float volume_ = 1;
     bool muted_ = false, play_next_ = false, want_subtitles_ = true;
     int speed_ = 2;
-    Clock::time_point remembered_at_{}, moved_{}, note_until_{}, tapped_{};
+    Clock::time_point remembered_at_{}, reported_at_{}, moved_{}, note_until_{}, tapped_{};
     float mouse_x_ = -1, mouse_y_ = -1;
     std::vector<std::string> recent_;
     bool list_open_ = true, controls_shown_ = true;
@@ -158,7 +159,6 @@ private:
     std::vector<video::Cue> cues_;
     std::mutex cue_mutex_;
     std::vector<video::Cue> new_cues_;
-    std::vector<video::Cue> picked_;     // of a file the user opened
     std::string shown_;
     float shown_at_w_ = 0;
 
@@ -191,6 +191,9 @@ void App::closeVideo() {
     cues_.clear();
     view_->rgba.clear();
     showSubtitle("");
+    now_->setText("0:00");
+    length_->setText("0:00");
+    seek_->setValue(0);
 }
 
 bool App::openFd(int fd, const std::string& name, const std::string& in_folder) {
@@ -213,7 +216,6 @@ bool App::openFd(int fd, const std::string& name, const std::string& in_folder) 
         note(fbx::xkit::trf("Can't play {0}", {name_}));
         XApplication::setTitle(fbx::xkit::tr("Video Player"));
         name_.clear();
-        length_->setText("0:00");
         showList();
         return false;
     }
@@ -280,6 +282,7 @@ void App::report() {
     s.volume_ = static_cast<uint32_t>(std::lround(volume_ * 100));
     s.is_playing_ = decoder_->playing() ? 1 : 0;
     reported_ = s;
+    reported_at_ = Clock::now();
     bus_->Call("com.freebsdx.MediaPlayer", static_cast<uint32_t>(MediaPlayerOpcode::ReportState), {reinterpret_cast<const uint8_t*>(&s), sizeof(s)}, nullptr);
 }
 
@@ -422,19 +425,7 @@ void App::chooseSubtitles(int which) {
             [this, mine = opened_](XFileDialog::Picked p) {
                 if (p.cancelled || mine != opened_) return;
                 if (!p.fd) return note(fbx::xkit::trf("Couldn't open that file: {0}", {p.error}));
-                if (!readSubtitles(p.fd.get(), nameOf(p.path))) return;
-                decoder_->setSubtitleTrack(-1);
-                // It's one of the choices from now on.
-                auto names = subs_->options();
-                names.insert(names.end() - 1, brief(nameOf(p.path)));
-                choices_.insert(choices_.end() - 1, Choice{Choice::Picked, -1, {}});
-                chosen_ = static_cast<int>(choices_.size()) - 2;
-                picked_ = cues_;
-                auto again = std::make_shared<DropdownWidget>(names, chosen_, subs_->onChange());
-                again->setAccessibilityLabel(fbx::xkit::tr("Subtitles"));
-                subs_box_->clearChildren();
-                subs_ = again;
-                subs_box_->addChild(subs_);
+                subtitlesFrom(p.fd.get(), nameOf(p.path));
             });
         return;
     }
@@ -445,7 +436,7 @@ void App::chooseSubtitles(int which) {
         const UniqueFd fd(folder_ ? ::openat(folder_.get(), c.file.c_str(), O_RDONLY | O_CLOEXEC) : -1);
         if (!fd) { note(fbx::xkit::trf("Couldn't open {0}", {nameOf(c.file)})); which = 0; }
         else if (!readSubtitles(fd.get(), nameOf(c.file))) which = 0;
-    } else if (c.kind == Choice::Picked) cues_ = picked_;
+    } else if (c.kind == Choice::Picked) cues_ = c.cues;
     chosen_ = which;
     subs_->setSelected(which);
 }
@@ -457,6 +448,22 @@ bool App::readSubtitles(int fd, const std::string& name) {
     if (cues.empty()) { note(fbx::xkit::trf("There are no subtitles to be read in {0}", {name})); return false; }
     cues_ = std::move(cues);
     return true;
+}
+
+// Of a file the user picked or dropped here: it's one of the choices from now on.
+void App::subtitlesFrom(int fd, const std::string& name) {
+    if (!readSubtitles(fd, name)) return;
+    decoder_->setSubtitleTrack(-1);
+    { std::lock_guard lk(cue_mutex_); new_cues_.clear(); }
+    auto names = subs_->options();
+    names.insert(names.end() - 1, brief(name));
+    choices_.insert(choices_.end() - 1, Choice{Choice::Picked, -1, {}, cues_});
+    chosen_ = static_cast<int>(choices_.size()) - 2;
+    auto again = std::make_shared<DropdownWidget>(names, chosen_, subs_->onChange());
+    again->setAccessibilityLabel(fbx::xkit::tr("Subtitles"));
+    subs_box_->clearChildren();
+    subs_ = again;
+    subs_box_->addChild(subs_);
 }
 
 void App::showSubtitle(const std::string& text) {
@@ -594,7 +601,7 @@ bool App::key(const InputMessage& m) {
     }
     const bool arrows = role != "Slider" && !(list_panel_->isVisible() && !decoder_);
     switch (m.value_a_) {
-    case 57: case 25: if (role == "Button" && m.value_a_ == 57) return false; setPlaying(decoder_ && !decoder_->playing()); return true;   // Space, P
+    case 57: case 25: if (m.value_a_ == 57 && (role == "Button" || role == "Switch" || role == "Dropdown")) return false; setPlaying(decoder_ && !decoder_->playing()); return true;   // Space, P
     case 105: if (!arrows) return false; seekBy(m.modifiers_ & 1u ? -60 : -10); return true;
     case 106: if (!arrows) return false; seekBy(m.modifiers_ & 1u ? 60 : 10); return true;
     case 103: if (!arrows) return false; setVolume(volume_ + 0.05f); note(fbx::xkit::trf("Volume {0}%", {std::to_string(std::lround(volume_ * 100))})); return true;
@@ -668,6 +675,8 @@ void App::frame() {
         if (all > 0) seek_->setValue(static_cast<float>(std::min(1.0, at / all)));
         if (Clock::now() - remembered_at_ > std::chrono::seconds(10)) rememberPlace();
     }
+    // (The desktop's panel shows how far it is, and knows only what it's told.)
+    if (Clock::now() - reported_at_ >= std::chrono::seconds(1) && (decoder_->playing() || static_cast<uint32_t>(at * 1000) != reported_.position_ms_)) report();
     showSubtitle(cues_.empty() ? std::string{} : video::shownAt(cues_, at));
 }
 
@@ -812,7 +821,11 @@ void App::start(XBusClient& bus, const std::string& first) {
 
     bus.OnBroadcast([this](const XBusMessage& m) {
         if (MediaFolder::isRevoked(m)) {
-            if (!path_.empty()) closeVideo();
+            if (!path_.empty() && decoder_) {
+                closeVideo();
+                title_->setText(fbx::xkit::tr("No video open"));
+                XApplication::setTitle(fbx::xkit::tr("Video Player"));
+            }
             path_.clear();
             folder_ = UniqueFd{};
             folder_name_.clear();
@@ -852,8 +865,7 @@ void App::start(XBusClient& bus, const std::string& first) {
         const std::string path = uriToPath(data);
         const auto fd = XApplication::takeDroppedFile();
         if (video::isSubtitle(nameOf(path)) && fd && decoder_) {
-            decoder_->setSubtitleTrack(-1);
-            (void)readSubtitles(fd.get(), nameOf(path));
+            subtitlesFrom(fd.get(), nameOf(path));
             return;
         }
         if (path.empty() || !video::isVideo(nameOf(path))) return;
