@@ -10,6 +10,6 @@
   "mime_types": [
     "video/mp4",
     "video/x-matroska",
-    "video/webm"
+    "video/webm", "video/quicktime", "video/x-msvideo", "video/mpeg", "video/mp2t", "video/ogg", "video/3gpp", "video/x-flv", "video/x-ms-wmv"
   ]
 }
