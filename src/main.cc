@@ -798,6 +798,7 @@ std::shared_ptr<Widget> App::build() {
     next_->setDisabled(true);
     XApplication::setOnShortcut([this](const InputMessage& m) { return key(m); });
     XApplication::setOnFrame([this] { frame(); });
+    XApplication::setOnEnding([this] { rememberPlace(); AppSettings::flush(); });
     XApplication::setOnCloseRequest([this] {
         closeVideo();
         AppSettings::flush();
