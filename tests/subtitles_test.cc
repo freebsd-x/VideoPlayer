@@ -2,6 +2,7 @@
 #include "xkit/natural_order.h"
 #include <algorithm>
 #include <gtest/gtest.h>
+#include <chrono>
 
 using namespace video;
 using Cues = std::vector<Cue>;
@@ -65,6 +66,17 @@ TEST_F(Subtitles, CharactersByNumber) {
     EXPECT_EQ("&#; &#x; &#12a; R&#38", plainText("&#; &#x; &#12a; R&#38"));
     EXPECT_EQ("a b", plainText("a&#0;b"));
     EXPECT_EQ("a b", plainText("a&#xD800;b"));
+}
+
+// A long one is read at once: each line was looked past to the end of the file (minutes).
+TEST_F(Subtitles, ALongOneTakesNoTime) {
+    std::string smi = "<SAMI><BODY>", marks = "1\n00:00:01,000 --> 00:00:02,000\n";
+    for (int i = 0; i < 45000; ++i) smi += "<SYNC Start=" + std::to_string(i * 1000) + "><P>a";
+    for (int i = 0; i < 300000; ++i) marks += "<a{\\&#";
+    const auto from = std::chrono::steady_clock::now();
+    EXPECT_EQ(parseSubtitles(smi + "</BODY></SAMI>").size(), 45000u);
+    EXPECT_EQ(parseSubtitles(marks).size(), 1u);
+    EXPECT_LT(std::chrono::steady_clock::now() - from, std::chrono::seconds(8));
 }
 
 TEST_F(Subtitles, TheOldKoreanEncoding) {

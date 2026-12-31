@@ -87,6 +87,24 @@ std::string convert(iconv_t cd, std::string_view s) {
     return out;
 }
 
+// Where the next `what` is, for places asked one after the other: it's looked for once, not
+// to the end of the file each time (a long .smi took minutes, its </body> being at the end).
+class Next {
+public:
+    Next(std::string_view in, std::string_view what) : in_(in), what_(what) {}
+    size_t operator()(size_t from) {
+        if (from < asked_ || at_ < from || !looked_) at_ = in_.find(what_, from);
+        looked_ = true;
+        asked_ = from;
+        return at_;
+    }
+
+private:
+    std::string_view in_, what_;
+    size_t at_ = 0, asked_ = 0;
+    bool looked_ = false;
+};
+
 std::string_view trimmed(std::string_view s) noexcept {
     while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.remove_prefix(1);
     while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.remove_suffix(1);
@@ -180,21 +198,22 @@ std::vector<Cue> parseSami(std::string_view s) {
         if (!v.empty() && (v.front() == '"' || v.front() == '\'')) v.remove_prefix(1);
         return v.substr(0, v.find_first_of("\"' \t\r\n>"));
     };
+    Next body(low, "</body"), p_tag(low, "<p");
     for (size_t at = low.find("<sync"); at != std::string::npos;) {
         const size_t next = low.find("<sync", at + 5);
         const size_t close = low.find('>', at);
         if (close == std::string::npos) break;
         const double from = std::atof(std::string(attribute(std::string_view(low).substr(at, close - at), "start")).c_str()) / 1000.0;
-        const size_t end = std::min({next, low.find("</body", close), low.size()});
+        const size_t end = std::min({next, body(close), low.size()});
         const auto paragraph = [&](size_t p) {
-            size_t tag = low.find("<p", p);
-            while (tag < end && low[tag + 2] != '>' && !std::isspace(static_cast<unsigned char>(low[tag + 2]))) tag = low.find("<p", tag + 2);
+            size_t tag = p_tag(p);
+            while (tag < end && low[tag + 2] != '>' && !std::isspace(static_cast<unsigned char>(low[tag + 2]))) tag = p_tag(tag + 2);
             return std::min(tag, end);
         };
         for (size_t p = close + 1; p < end;) {
             const size_t tag = paragraph(p);
             // (Some leave the <P> out: then it's all of it, in the language before.)
-            if (tag == end && (p != close + 1 || low.find("<p", p) < end)) break;
+            if (tag == end && (p != close + 1 || p_tag(p) < end)) break;
             const size_t tag_end = tag == end ? close : low.find('>', tag);
             if (tag_end == std::string::npos || tag_end >= end) break;
             if (tag != end) cls = attribute(std::string_view(low).substr(tag, tag_end - tag), "class");
@@ -239,10 +258,11 @@ std::string toUtf8(std::string_view s) {
 
 std::string plainText(std::string_view s) {
     std::string out;
+    Next mark_end(s, ">"), brace_end(s, "}");
     for (size_t i = 0; i < s.size(); ++i) {
         const char c = s[i];
         if (c == '<') {
-            const size_t end = s.find('>', i);
+            const size_t end = mark_end(i);
             // (A "<" that's no mark: "3 < 4".)
             if (end != std::string_view::npos && i + 1 < s.size() && (std::isalpha(static_cast<unsigned char>(s[i + 1])) || s[i + 1] == '/' || s[i + 1] == '!' || std::isdigit(static_cast<unsigned char>(s[i + 1])))) {
                 const std::string tag = lower(s.substr(i + 1, 2));
@@ -251,7 +271,7 @@ std::string plainText(std::string_view s) {
                 continue;
             }
         } else if (c == '{' && i + 1 < s.size() && s[i + 1] == '\\') {
-            const size_t end = s.find('}', i);
+            const size_t end = brace_end(i);
             if (end != std::string_view::npos) { i = end; continue; }
         } else if (c == '\\' && i + 1 < s.size() && (s[i + 1] == 'N' || s[i + 1] == 'n' || s[i + 1] == 'h')) {
             out += s[i + 1] == 'h' ? ' ' : '\n';
@@ -267,8 +287,8 @@ std::string plainText(std::string_view s) {
             if (it != std::end(kNamed)) { out += it->second; i += it->first.size() - 1; continue; }
             if (i + 2 < s.size() && s[i + 1] == '#') {      // &#8217; &#x2019;
                 const bool hex = (s[i + 2] | 32) == 'x';
-                const size_t from = i + (hex ? 3 : 2), end = s.find(';', from);
-                if (end != std::string_view::npos && end > from && end - from <= 7) {
+                const size_t from = i + (hex ? 3 : 2), end = std::min(s.find_first_of(";&", from), s.size());
+                if (end < s.size() && s[end] == ';' && end > from && end - from <= 7) {
                     const std::string number(s.substr(from, end - from));
                     if (number.find_first_not_of(hex ? "0123456789abcdefABCDEF" : "0123456789") == std::string::npos) {
                         addCharacter(out, std::strtoul(number.c_str(), nullptr, hex ? 16 : 10));
