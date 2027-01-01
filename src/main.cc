@@ -23,6 +23,7 @@
 #include "xkit/video_decoder.h"
 #include "xkit/widget.h"
 #include "xkit/xbus_client.h"
+#include "xkit/open_files.h"
 #include "xrender/font_manager.h"
 
 #include <algorithm>
@@ -86,7 +87,7 @@ std::string trackName(const VideoDecoder::Track& t, size_t number, const char* w
 class App {
 public:
     std::shared_ptr<Widget> build();
-    void start(XBusClient& bus, const std::string& first);
+    void start(XBusClient& bus, const std::string& first, bool again);
     void frame();
 
 private:
@@ -131,6 +132,7 @@ private:
     XBusClient* bus_ = nullptr;
     std::unique_ptr<VideoDecoder> decoder_;
     std::string name_, path_;     // path_: in the folder, if it's from there
+    OpenFilesNow open_now_;
     std::string opened_path_;     // its whole path, to tell that by
     int64_t size_ = 0;
     uint32_t stream_ = 0;         // the audio service's
@@ -797,7 +799,10 @@ std::shared_ptr<Widget> App::build() {
     prev_->setDisabled(true);
     next_->setDisabled(true);
     XApplication::setOnShortcut([this](const InputMessage& m) { return key(m); });
-    XApplication::setOnFrame([this] { frame(); });
+    XApplication::setOnFrame([this] {
+        open_now_.say({decoder_ ? opened_path_ : ""});
+        frame();
+    });
     XApplication::setOnEnding([this] { rememberPlace(); AppSettings::flush(); });
     XApplication::setOnCloseRequest([this] {
         closeVideo();
@@ -807,7 +812,7 @@ std::shared_ptr<Widget> App::build() {
     return root;
 }
 
-void App::start(XBusClient& bus, const std::string& first) {
+void App::start(XBusClient& bus, const std::string& first, bool again) {
     bus_ = &bus;
     XApplication::setTitle(fbx::xkit::tr("Video Player"));
     XApplication::setOnFullscreen([this](bool) { moved_ = Clock::now(); XApplication::wakeIn(3100); showList(); });
@@ -881,7 +886,7 @@ void App::start(XBusClient& bus, const std::string& first) {
     if (!first.empty()) {
         const UniqueFd fd(::open(first.c_str(), O_RDONLY | O_CLOEXEC));
         opened_path_ = first;
-        if (fd) openFd(fd.get(), first, "");
+        if (fd && openFd(fd.get(), first, "") && again) setPlaying(false);      // (nothing plays by itself at sign-in)
         else note(fbx::xkit::trf("Couldn't open {0}", {nameOf(first)}));
     }
 }
@@ -900,5 +905,5 @@ int main(int argc, char** argv) {
     static App app;   // (its threads may outlast main's end)
     auto root = app.build();
     return XApplication::Run(root, "/tmp/freebsdx.sock", /*sandboxed=*/false, /*is_shell=*/false,
-                             [first](XBusClient& bus) { app.start(bus, first); });
+                             [first, again = OpenFilesNow::from(argc, argv).again](XBusClient& bus) { app.start(bus, first, again); });
 }
